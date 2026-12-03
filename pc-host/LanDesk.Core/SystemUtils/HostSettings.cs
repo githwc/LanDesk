@@ -32,8 +32,152 @@ public sealed class HostSettings
     public bool PreventSleep { get; set; } = true;
     public bool AllowClipboardSync { get; set; } = true;
     public bool AllowAssist { get; set; } = true;
+    public bool AutoUnlockEnabled { get; set; } = false;
+    public string AutoUnlockPasswordProtected { get; set; } = string.Empty;
     public string FileTransferDirectory { get; set; } = string.Empty;
     public RelayConfigDto Relay { get; set; } = new();
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasAutoUnlockPassword => !string.IsNullOrWhiteSpace(AutoUnlockPasswordProtected);
+
+    public void SetAutoUnlockPassword(string? plainPassword)
+    {
+        if (string.IsNullOrEmpty(plainPassword))
+        {
+            AutoUnlockPasswordProtected = string.Empty;
+            return;
+        }
+        AutoUnlockPasswordProtected = DpapiProtectMachine(plainPassword);
+    }
+
+    public string? GetAutoUnlockPassword()
+    {
+        if (string.IsNullOrWhiteSpace(AutoUnlockPasswordProtected)) return null;
+        return DpapiUnprotectMachine(AutoUnlockPasswordProtected);
+    }
+
+    private static readonly byte[] AutoUnlockEntropy = Encoding.UTF8.GetBytes("LanDesk-AutoUnlock-v6-DPAPI");
+
+    public static string DpapiProtectMachine(string plainText)
+    {
+        byte[] plainBytes = Encoding.UTF8.GetBytes(plainText);
+        if (TryCryptProtect(plainBytes, AutoUnlockEntropy, out var cipher) && cipher != null)
+            return "dpapi:" + Convert.ToBase64String(cipher);
+        return string.Empty;
+    }
+
+    public static string? DpapiUnprotectMachine(string stored)
+    {
+        if (string.IsNullOrWhiteSpace(stored)) return null;
+        string b64 = stored.StartsWith("dpapi:", StringComparison.Ordinal) ? stored.Substring(6) : stored;
+        try
+        {
+            byte[] cipher = Convert.FromBase64String(b64);
+            if (TryCryptUnprotect(cipher, AutoUnlockEntropy, out var plain) && plain != null)
+                return Encoding.UTF8.GetString(plain);
+        }
+        catch { }
+        return null;
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct DATA_BLOB
+    {
+        public int cbData;
+        public IntPtr pbData;
+    }
+
+    private const int CRYPTPROTECT_UI_FORBIDDEN = 0x1;
+    private const int CRYPTPROTECT_LOCAL_MACHINE = 0x4;
+
+    [System.Runtime.InteropServices.DllImport("crypt32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern bool CryptProtectData(
+        ref DATA_BLOB pDataIn,
+        string? szDataDescr,
+        ref DATA_BLOB pOptionalEntropy,
+        IntPtr pvReserved,
+        IntPtr pPromptStruct,
+        int dwFlags,
+        out DATA_BLOB pDataOut);
+
+    [System.Runtime.InteropServices.DllImport("crypt32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern bool CryptUnprotectData(
+        ref DATA_BLOB pDataIn,
+        IntPtr ppszDataDescr,
+        ref DATA_BLOB pOptionalEntropy,
+        IntPtr pvReserved,
+        IntPtr pPromptStruct,
+        int dwFlags,
+        out DATA_BLOB pDataOut);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    private static bool TryCryptProtect(byte[] plain, byte[] entropy, out byte[]? cipher)
+    {
+        cipher = null;
+        var inBlob = default(DATA_BLOB);
+        var entBlob = default(DATA_BLOB);
+        var outBlob = default(DATA_BLOB);
+        try
+        {
+            inBlob.cbData = plain.Length;
+            inBlob.pbData = System.Runtime.InteropServices.Marshal.AllocHGlobal(plain.Length);
+            System.Runtime.InteropServices.Marshal.Copy(plain, 0, inBlob.pbData, plain.Length);
+
+            entBlob.cbData = entropy.Length;
+            entBlob.pbData = System.Runtime.InteropServices.Marshal.AllocHGlobal(entropy.Length);
+            System.Runtime.InteropServices.Marshal.Copy(entropy, 0, entBlob.pbData, entropy.Length);
+
+            if (!CryptProtectData(ref inBlob, "LanDeskAutoUnlock", ref entBlob, IntPtr.Zero, IntPtr.Zero,
+                    CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, out outBlob))
+                return false;
+
+            cipher = new byte[outBlob.cbData];
+            System.Runtime.InteropServices.Marshal.Copy(outBlob.pbData, cipher, 0, outBlob.cbData);
+            return true;
+        }
+        catch { return false; }
+        finally
+        {
+            if (inBlob.pbData != IntPtr.Zero) System.Runtime.InteropServices.Marshal.FreeHGlobal(inBlob.pbData);
+            if (entBlob.pbData != IntPtr.Zero) System.Runtime.InteropServices.Marshal.FreeHGlobal(entBlob.pbData);
+            if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
+        }
+    }
+
+    private static bool TryCryptUnprotect(byte[] cipher, byte[] entropy, out byte[]? plain)
+    {
+        plain = null;
+        var inBlob = default(DATA_BLOB);
+        var entBlob = default(DATA_BLOB);
+        var outBlob = default(DATA_BLOB);
+        try
+        {
+            inBlob.cbData = cipher.Length;
+            inBlob.pbData = System.Runtime.InteropServices.Marshal.AllocHGlobal(cipher.Length);
+            System.Runtime.InteropServices.Marshal.Copy(cipher, 0, inBlob.pbData, cipher.Length);
+
+            entBlob.cbData = entropy.Length;
+            entBlob.pbData = System.Runtime.InteropServices.Marshal.AllocHGlobal(entropy.Length);
+            System.Runtime.InteropServices.Marshal.Copy(entropy, 0, entBlob.pbData, entropy.Length);
+
+            if (!CryptUnprotectData(ref inBlob, IntPtr.Zero, ref entBlob, IntPtr.Zero, IntPtr.Zero,
+                    CRYPTPROTECT_UI_FORBIDDEN, out outBlob))
+                return false;
+
+            plain = new byte[outBlob.cbData];
+            System.Runtime.InteropServices.Marshal.Copy(outBlob.pbData, plain, 0, outBlob.cbData);
+            return true;
+        }
+        catch { return false; }
+        finally
+        {
+            if (inBlob.pbData != IntPtr.Zero) System.Runtime.InteropServices.Marshal.FreeHGlobal(inBlob.pbData);
+            if (entBlob.pbData != IntPtr.Zero) System.Runtime.InteropServices.Marshal.FreeHGlobal(entBlob.pbData);
+            if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
+        }
+    }
 
     // Short-lived Temporary Assistance code (in-memory, expires automatically after 5 minutes)
     [System.Text.Json.Serialization.JsonIgnore]
@@ -105,14 +249,18 @@ public sealed class HostSettings
             RequirePin = false;
             if (DefaultFps < 60) DefaultFps = 60;
             if (DefaultBitrateKbps < 20000) DefaultBitrateKbps = 20000;
-            if (Relay.ServerPort <= 0 || Relay.ServerPort == 21120)
+            if (string.IsNullOrWhiteSpace(Relay.ServerHost) || Relay.ServerPort == 21120)
             {
+                Relay.ServerHost = ProtocolConstants.BuiltInRelayHost;
                 Relay.ServerPort = ProtocolConstants.BuiltInRelayPort;
             }
-            if (string.IsNullOrWhiteSpace(Relay.ServerHost) || string.IsNullOrWhiteSpace(Relay.SecretKey))
+            if (string.IsNullOrWhiteSpace(Relay.SecretKey))
             {
-                Relay.Enabled = false;
+                Relay.SecretKey = ProtocolConstants.BuiltInRelayToken;
             }
+            bool hasRelayCreds = !string.IsNullOrWhiteSpace(Relay.ServerHost) && !string.IsNullOrWhiteSpace(Relay.SecretKey);
+            Relay.Enabled = hasRelayCreds;
+            Relay.AllowRelayData = hasRelayCreds;
             ConfigVersion = CurrentConfigVersion;
             changed = true;
         }
@@ -124,11 +272,7 @@ public sealed class HostSettings
         }
         if (string.IsNullOrWhiteSpace(Relay.ServerHost) || string.IsNullOrWhiteSpace(Relay.SecretKey))
         {
-            if (Relay.Enabled)
-            {
-                Relay.Enabled = false;
-                changed = true;
-            }
+            if (Relay.Enabled) { Relay.Enabled = false; changed = true; }
         }
 
         return changed;

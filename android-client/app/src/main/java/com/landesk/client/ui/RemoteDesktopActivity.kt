@@ -1,7 +1,6 @@
 package com.landesk.client.ui
 
 import android.animation.ValueAnimator
-import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -44,6 +43,10 @@ import com.landesk.client.input.ExternalKeyboardProcessor
 import com.landesk.client.input.GamepadController
 import com.landesk.client.input.HardwareInputMapper
 import com.landesk.client.input.KeyboardInterceptBridge
+import com.landesk.client.input.TouchKeymapControl
+import com.landesk.client.input.TouchKeymapControlType
+import com.landesk.client.input.TouchKeymapProfile
+import com.landesk.client.input.TouchKeymapStore
 import com.landesk.client.input.TwoFingerGestureClassifier
 import com.landesk.client.input.TwoFingerIntent
 import com.landesk.client.protocol.*
@@ -72,6 +75,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
     private lateinit var profileStore: PerHostProfileStore
     private lateinit var routeCacheStore: NetworkRouteCacheStore
     private lateinit var customShortcutStore: CustomShortcutStore
+    private lateinit var touchKeymapStore: TouchKeymapStore
     private var lastCutoutLeftPx: Int = 0
     private var lastCutoutRightPx: Int = 0
     private var lastCutoutLeftBottomPx: Int = 0
@@ -110,6 +114,11 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
     private lateinit var touchLayer: View
     private lateinit var virtualCursorView: VirtualCursorOverlayView
     private lateinit var virtualGamepadView: VirtualGamepadOverlayView
+    private lateinit var touchKeymapOverlay: TouchKeymapOverlayView
+    private lateinit var keymapEditBar: LinearLayout
+    private lateinit var btnGameModeToggle: LinearLayout
+    private lateinit var iconGameModeToggle: FlatIconView
+    private lateinit var txtGameModeToggle: TextView
     private lateinit var txtLeftHud: TextView
     private lateinit var txtHostNoticeBanner: TextView
     private lateinit var txtZoomPill: TextView
@@ -168,6 +177,17 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
     private var matchClientResolution: Boolean = false
     private var virtualGamepadEnabled: Boolean = false
     private var virtualGamepadAlpha: Float = 0.65f
+    // v6.0.0: Quality vs FPS priority + Game mouse auto-switch + Touch keymap + Auto unlock
+    private var streamPriority: String = "quality"
+    private var fpsPriorityFloor: Int = 60
+    private var gameMouseMode: String = "AUTO" // "AUTO" | "RELATIVE" | "CURSOR"
+    private var gameMouseSensitivity: Float = 1.0f
+    private var pcReportedRelativeMouse: Boolean = false
+    private var touchKeymapEnabled: Boolean = false
+    private var touchKeymapProfileId: String = "fps_default"
+    private var touchKeymapAlpha: Float = 0.72f
+    private var autoUnlockEnabled: Boolean = false
+    private var autoUnlockPassword: String = ""
     private val uiEase = PathInterpolator(0.22f, 1f, 0.36f, 1f)
     private var railVisible: Boolean = true
     private var drawerVisible: Boolean = false
@@ -248,6 +268,15 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
     private var lastBtMouseButtons = 0
     private val accessibilityKeyHandler: (KeyEvent) -> Boolean = { ev -> handleAccessibilityKeyEvent(ev) }
 
+    // Off-UI-thread animated .ani cursor PNG decoder + 24-frame LRU cache (0ms main-thread decode!)
+    private val cursorDecodeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "LanDesk-CursorDecode").apply { isDaemon = true }
+    }
+    private val cursorBitmapCache = object : LinkedHashMap<Long, android.graphics.Bitmap>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, android.graphics.Bitmap>?): Boolean = size > 24
+    }
+    @Volatile private var latestCursorSeq: Long = 0L
+
     // Android -> PC automatic clipboard listener (respects per-session toggle)
     private var clipboardManager: ClipboardManager? = null
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
@@ -271,6 +300,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         overlayPolicy = RemoteOverlayPolicy(isTabletDevice)
         customShortcutStore = CustomShortcutStore(this)
         customShortcuts = customShortcutStore.load().toMutableList()
+        touchKeymapStore = TouchKeymapStore(this)
         externalKbStore = ExternalKeyboardPrefsStore(this)
         externalKbProcessor = ExternalKeyboardProcessor(externalKbStore.load())
         clientCapabilities = DeviceCapabilityProbe.probeClient(this)
@@ -307,9 +337,11 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         txtLeftHud.visibility = if (showLeftHud) View.VISIBLE else View.GONE
         virtualGamepadView.overlayAlpha = virtualGamepadAlpha
         virtualGamepadView.visibility = if (virtualGamepadEnabled) View.VISIBLE else View.GONE
+        applyTouchKeymapStateToOverlay()
         keyboardPanel.setHapticEnabled(keyboardHapticEnabled)
         virtualCursorView.setStyleAndSize(virtualCursorStyle, virtualCursorSize)
         updateVirtualCursorVisual()
+        updateGameModeTogglePill()
         syncDrawerState()
         applyOverlayDecision(overlayPolicy.onInitialSessionReady(autoHideRail))
 
@@ -356,12 +388,27 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
             },
             onRequestKeyframe = {
                 session?.requestKeyframe()
+            },
+            onCodecConfigured = {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        applyPreferredHighRefreshRate(currentFps)
+                    }
+                }
             }
         ).apply {
             setTargetFps(currentFps)
             start()
         }
 
+        StreamPerfLogger.startNewSession(
+            context = applicationContext,
+            hostLabel = "$hostName ($hostIp:$hostPort id=$deviceId)",
+            requestedSummary = "maxW=$currentMaxWidth fps=$currentFps br=${currentBitrateKbps}k codec=$currentCodec " +
+                "prio=$streamPriority floor=$fpsPriorityFloor 444=$color444Enabled hdr=$hdrEnabled audio=$audioEnabled " +
+                "forceRelay=$forceCloudRelaySession useRendezvous=$useRelayRendezvous",
+            displaySummary = buildDisplayModesSummary()
+        )
         startSession()
     }
 
@@ -409,6 +456,27 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         matchClientResolution = p.matchClientResolution
         virtualGamepadEnabled = p.virtualGamepadEnabled
         virtualGamepadAlpha = p.virtualGamepadAlpha.coerceIn(0.25f, 0.95f)
+        streamPriority = if (p.streamPriority.equals("fps", ignoreCase = true)) "fps" else "quality"
+        fpsPriorityFloor = p.fpsPriorityFloor.coerceIn(24, 144)
+        gameMouseMode = when (p.gameMouseMode.uppercase()) {
+            "RELATIVE", "CURSOR", "AUTO" -> p.gameMouseMode.uppercase()
+            else -> "AUTO"
+        }
+        gameMouseSensitivity = p.gameMouseSensitivity.coerceIn(0.30f, 3.00f)
+        touchKeymapEnabled = p.touchKeymapEnabled
+        touchKeymapProfileId = p.touchKeymapProfileId.ifBlank { "fps_default" }
+        touchKeymapAlpha = p.touchKeymapAlpha.coerceIn(0.20f, 0.95f)
+        autoUnlockEnabled = p.autoUnlockEnabled
+        autoUnlockPassword = p.autoUnlockPassword
+        // Seamless one-time migration from pre-v6.0.0 unlock vault so existing saved passwords auto-unlock immediately
+        if (autoUnlockPassword.isBlank()) {
+            val legacyPrefs = getSharedPreferences("landesk_unlock_vault", Context.MODE_PRIVATE)
+            val legacyPwd = legacyPrefs.getString("winpin_${deviceId.ifBlank { hostIp }}", "") ?: ""
+            if (legacyPwd.isNotBlank()) {
+                autoUnlockPassword = legacyPwd
+                autoUnlockEnabled = true
+            }
+        }
 
         gamepadController.leftDeadzone = p.leftDeadzone
         gamepadController.rightDeadzone = p.rightDeadzone
@@ -462,7 +530,16 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
                 muteHostAudio = muteHostAudio,
                 matchClientResolution = matchClientResolution,
                 virtualGamepadEnabled = virtualGamepadEnabled,
-                virtualGamepadAlpha = virtualGamepadAlpha
+                virtualGamepadAlpha = virtualGamepadAlpha,
+                streamPriority = streamPriority,
+                fpsPriorityFloor = fpsPriorityFloor,
+                gameMouseMode = gameMouseMode,
+                gameMouseSensitivity = gameMouseSensitivity,
+                touchKeymapEnabled = touchKeymapEnabled,
+                touchKeymapProfileId = touchKeymapProfileId,
+                touchKeymapAlpha = touchKeymapAlpha,
+                autoUnlockEnabled = autoUnlockEnabled,
+                autoUnlockPassword = autoUnlockPassword
             )
         )
     }
@@ -518,12 +595,20 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
             },
             renderedFramesConsumer = { videoDecoder.consumeRenderedFrameCount() },
             initialHideRemoteCursorProvider = { shouldHideRemoteCursorNow() },
-            routeCacheStore = routeCacheStore
+            routeCacheStore = routeCacheStore,
+            initialStreamPriority = streamPriority,
+            initialFpsPriorityFloor = fpsPriorityFloor,
+            autoUnlockPasswordProvider = {
+                if (autoUnlockEnabled && autoUnlockPassword.isNotBlank()) autoUnlockPassword else null
+            }
         ).also { it.connect() }
     }
 
+    private fun isEffectiveGameRelativeLookActive(): Boolean =
+        pointerLockEnabled || gameMouseMode == "RELATIVE" || (gameMouseMode == "AUTO" && pcReportedRelativeMouse)
+
     private fun shouldHideRemoteCursorNow(): Boolean =
-        inputMode == ControlInputMode.VIRTUAL_MOUSE && hidePcCursorInVirtualMouse && !pointerLockEnabled
+        inputMode == ControlInputMode.VIRTUAL_MOUSE && hidePcCursorInVirtualMouse && !isEffectiveGameRelativeLookActive()
 
     private fun enableImmersiveFullscreen() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -532,9 +617,43 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
     }
 
+    private fun currentPanelRefreshRateHz(): Float {
+        return try {
+            val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else {
+                @Suppress("DEPRECATION") windowManager.defaultDisplay
+            }
+            disp?.mode?.refreshRate ?: 60f
+        } catch (_: Exception) {
+            60f
+        }
+    }
+
+    private fun buildDisplayModesSummary(): String {
+        val dm = resources.displayMetrics
+        return try {
+            val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else {
+                @Suppress("DEPRECATION") windowManager.defaultDisplay
+            }
+            if (disp != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val cur = disp.mode
+                val allModes = disp.supportedModes.joinToString(",") {
+                    "${it.modeId}:${it.physicalWidth}x${it.physicalHeight}@${"%.1f".format(it.refreshRate)}Hz"
+                }
+                "dm=${dm.widthPixels}x${dm.heightPixels}@${"%.2f".format(dm.density)}x curMode=${cur.modeId}(${cur.physicalWidth}x${cur.physicalHeight}@${"%.1f".format(cur.refreshRate)}Hz) modes=[$allModes]"
+            } else {
+                "dm=${dm.widthPixels}x${dm.heightPixels}@${"%.2f".format(dm.density)}x"
+            }
+        } catch (e: Exception) {
+            "dm=${dm.widthPixels}x${dm.heightPixels} err=${e.message}"
+        }
+    }
+
     /**
-     * Unlocks true 90/120/144Hz panel refresh rate on Xiaomi HyperOS, OnePlus, Samsung, and Pixel devices
-     * by requesting both Window.attributes.preferredDisplayModeId AND Surface.setFrameRate(FIXED_SOURCE)!
+     * Unlocks true 90/120/144Hz panel refresh rate on Xiaomi HyperOS, Android 15/16/17 ARR, OnePlus, Samsung & Pixel:
+     * 1. Keeps curMode when it already satisfies targetFps (avoids needlessly flipping dual-120Hz HyperOS modes)
+     * 2. Sets Android 15+ (API 35+) View.requestedFrameRate on BOTH rootFrame & surfaceView so ARR NEVER halves
+     *    SurfaceFlinger VSync to 60Hz when fingers leave the screen!
+     * 3. Applies BOTH Surface.setFrameRate AND SurfaceControl.Transaction.setFrameRate (and re-applies after MediaCodec.start!).
      */
     private fun applyPreferredHighRefreshRate(targetFps: Int) {
         val wantHz = targetFps.coerceIn(60, 144).toFloat()
@@ -547,21 +666,39 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
                 val sameResModes = disp.supportedModes.filter {
                     it.physicalWidth == curMode.physicalWidth && it.physicalHeight == curMode.physicalHeight
                 }.ifEmpty { disp.supportedModes.toList() }
-                // Pick the lowest refresh rate >= targetFps (or the maximum available refresh rate, e.g. 120Hz/144Hz)
-                val chosen = sameResModes
+                // Pick the lowest refresh rate >= targetFps; if curMode already matches that exact target refresh rate, keep curMode!
+                val bestHz = sameResModes
                     .filter { it.refreshRate >= wantHz - 2f }
-                    .minByOrNull { it.refreshRate }
-                    ?: sameResModes.maxByOrNull { it.refreshRate }
+                    .minOfOrNull { it.refreshRate }
+                    ?: sameResModes.maxOfOrNull { it.refreshRate }
+                val chosen = if (bestHz != null && kotlin.math.abs(curMode.refreshRate - bestHz) <= 1.5f) {
+                    curMode
+                } else {
+                    sameResModes.firstOrNull { bestHz != null && kotlin.math.abs(it.refreshRate - bestHz) <= 1.5f }
+                        ?: sameResModes.maxByOrNull { it.refreshRate }
+                }
                 if (chosen != null) {
                     val lp = window.attributes
                     if (lp.preferredDisplayModeId != chosen.modeId || lp.preferredRefreshRate != chosen.refreshRate) {
                         lp.preferredDisplayModeId = chosen.modeId
                         lp.preferredRefreshRate = chosen.refreshRate
                         window.attributes = lp
+                        StreamPerfLogger.logEvent(
+                            "DISP_HZ",
+                            "reqFps=$targetFps setMode=${chosen.modeId}(${chosen.physicalWidth}x${chosen.physicalHeight}@${"%.1f".format(chosen.refreshRate)}Hz) prevCur=${curMode.modeId}@${"%.1f".format(curMode.refreshRate)}Hz"
+                        )
                     }
                 }
             }
         } catch (_: Exception) {}
+
+        // Android 15/16/17 (API 35+) Adaptive Refresh Rate (ARR) vote:
+        // Explicitly pin rootFrame + surfaceView to wantHz so HyperOS / AOSP ARR NEVER halves VSync to 60Hz on touch-idle!
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            try { window.frameRateBoostOnTouchEnabled = true } catch (_: Exception) {}
+            try { if (::rootFrame.isInitialized) rootFrame.requestedFrameRate = wantHz } catch (_: Exception) {}
+            try { if (::surfaceView.isInitialized) surfaceView.requestedFrameRate = wantHz } catch (_: Exception) {}
+        }
 
         try {
             if (::surfaceView.isInitialized && surfaceView.holder.surface?.isValid == true) {
@@ -572,14 +709,33 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
 
     private fun applySurfaceFrameRate(surface: Surface?, targetFps: Int) {
         if (surface == null || !surface.isValid) return
+        val hz = targetFps.coerceIn(30, 144).toFloat()
         try {
-            val hz = targetFps.coerceIn(30, 144).toFloat()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 surface.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, Surface.CHANGE_FRAME_RATE_ALWAYS)
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 surface.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
             }
         } catch (_: Exception) {}
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && ::surfaceView.isInitialized) {
+            try {
+                val sc = surfaceView.surfaceControl
+                if (sc != null && sc.isValid) {
+                    val tx = SurfaceControl.Transaction()
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            tx.setFrameRate(sc, hz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, Surface.CHANGE_FRAME_RATE_ALWAYS)
+                        } else {
+                            tx.setFrameRate(sc, hz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+                        }
+                        tx.apply()
+                    } finally {
+                        tx.close()
+                    }
+                }
+            } catch (_: Exception) {}
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -620,6 +776,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         // Sticky-key guard: release all held PC keys/mouse & virtual/physical gamepad state on background!
         session?.sendShortcut("RELEASE_ALL_INPUT")
         if (::virtualGamepadView.isInitialized) virtualGamepadView.releaseAll()
+        if (::touchKeymapOverlay.isInitialized) touchKeymapOverlay.releaseAll()
         gamepadController.releaseAll()
     }
 
@@ -702,6 +859,33 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         }.apply { visibility = View.GONE }
         rootFrame.addView(virtualGamepadView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
+        // 4c. v6.0.0 Custom On-Screen Touch Key Mapping Overlay (按键映射 + 可视化拖拽编辑!)
+        touchKeymapOverlay = TouchKeymapOverlayView(
+            context = this,
+            onSendKey = { action, mods, vk ->
+                if (!viewOnlyMode) session?.sendKey(action, mods, vk)
+            },
+            onSendMouseButton = { btn, down ->
+                if (!viewOnlyMode) {
+                    val act = if (down) MouseAction.BUTTON_DOWN else MouseAction.BUTTON_UP
+                    session?.sendMouse(act, btn)
+                }
+            },
+            onSendRelativeLook = { dx, dy ->
+                if (!viewOnlyMode) {
+                    session?.sendMouse(MouseAction.MOVE_RELATIVE, relDx = dx.toShort(), relDy = dy.toShort())
+                }
+            },
+            onProfileEdited = { updated ->
+                touchKeymapStore.upsertProfile(updated)
+                if (drawerVisible) syncDrawerState()
+            },
+            onEditControlTapped = { ctrl ->
+                showEditKeymapControlDialog(ctrl)
+            }
+        ).apply { visibility = View.GONE }
+        rootFrame.addView(touchKeymapOverlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
         // 5. Left-Edge Transparent Monospace Telemetry HUD
         txtLeftHud = TextView(this).apply {
             text = "00:00:00\n极速直连\n连接中..."
@@ -737,13 +921,13 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
             rightMargin = dp(76)
         })
 
-        // 5c. Floating Frosted Zoom Level Pill (appears smoothly during 2-finger pinch-zoom & auto-fades!)
+        // 5c. Floating Frosted Zoom / Feedback Pill (clean flat 2D, zero emoji)
         txtZoomPill = TextView(this).apply {
-            text = "🔍 1.0x"
+            text = "1.0x"
             textSize = 12.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
-            background = roundedBg(Color.parseColor("#CC111827"), 18, Color.parseColor("#5560A5FA"))
+            background = roundedBg(Color.parseColor("#D8131824"), 18, Color.parseColor("#663B82F6"))
             setPadding(dp(14), dp(6), dp(14), dp(6))
             gravity = Gravity.CENTER
             visibility = View.GONE
@@ -753,7 +937,50 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         }
         rootFrame.addView(txtZoomPill, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            topMargin = dp(16)
+            topMargin = dp(48)
+        })
+
+        // 5d. v6.0.0 Smart 3D Game Mouse 1-Tap Switch Pill (视野 ↔ 光标 · 长按恢复智能自动)
+        iconGameModeToggle = FlatIconView(this, FlatIcon.CROSSHAIR_AIM, Color.parseColor("#38BDF8"), 1.85f)
+        txtGameModeToggle = TextView(this).apply {
+            text = "3D 视野 · 点切光标"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+        }
+        btnGameModeToggle = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(Color.parseColor("#D8131824"), 18, Color.parseColor("#6638BDF8"), 1)
+            setPadding(dp(12), dp(6), dp(13), dp(6))
+            visibility = View.GONE
+            addView(iconGameModeToggle, LinearLayout.LayoutParams(dp(15), dp(15)).apply { rightMargin = dp(6) })
+            addView(txtGameModeToggle)
+            setOnClickListener {
+                if (keyboardHapticEnabled) vibrateTiny()
+                val nowRel = isEffectiveGameRelativeLookActive()
+                gameMouseMode = if (nowRel) "CURSOR" else "RELATIVE"
+                onGameMouseModeApplied(
+                    toastMsg = if (gameMouseMode == "RELATIVE") "已一键切换：3D 视野模式（滑动转视角）" else "已一键切换：光标模式（可在仓库/背包点选）"
+                )
+            }
+            setOnLongClickListener {
+                if (keyboardHapticEnabled) vibrateTiny()
+                gameMouseMode = "AUTO"
+                onGameMouseModeApplied(toastMsg = "已恢复智能自动适配（进战场转视野 / 开背包用光标）")
+                true
+            }
+        }
+        rootFrame.addView(btnGameModeToggle, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            topMargin = dp(10)
+        })
+
+        // 5e. v6.0.0 Touch Keymap Visual Edit Mode Floating Toolbar
+        keymapEditBar = buildKeymapEditToolbar().apply { visibility = View.GONE }
+        rootFrame.addView(keymapEditBar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            topMargin = dp(10)
         })
 
         // 6. Optional On-Screen Mouse Buttons Pad (offset right of Left Liquid Glass Shortcut Capsule!)
@@ -876,7 +1103,8 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
             })
         }
 
-        // Start zero-stutter asynchronous live SurfaceView/JPEG backdrop refraction sampler for Glasswork optics!
+        // Continuous uninterrupted Choreographer-paced Liquid Glass sampler (NEVER pauses during touch!)
+        // Paired with direct zero-copy MediaCodec -> SurfaceView Hardware Overlay for full 4K@120fps!
         liveBackdropSampler = RemoteLiveBackdropSampler(
             surfaceView = surfaceView,
             jpegImageView = jpegImageView,
@@ -894,7 +1122,9 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
                 leftShortcutRail.updateLiveBackdrop(snap)
                 rightCollapseTab.updateLiveBackdrop(snap)
                 leftCollapseTab.updateLiveBackdrop(snap)
-            }
+            },
+            panelHzProvider = { currentPanelRefreshRateHz() },
+            isVideoFrameReady = { loadingOverlay.visibility != View.VISIBLE && videoWidth > 0 && videoHeight > 0 }
         ).also { it.start() }
 
         // 9. Right Slide-Out UU Operation/Display/Gamepad/Keyboard Drawer
@@ -1162,6 +1392,19 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         return capsule
     }
 
+    private fun resolveShortcutFlatIcon(iconKey: String): FlatIcon = when (iconKey) {
+        "win" -> FlatIcon.WIN_KEY
+        "copy" -> FlatIcon.COPY
+        "paste" -> FlatIcon.PASTE
+        "lock" -> FlatIcon.LOCK
+        "camera" -> FlatIcon.CAMERA_SNAP
+        "window" -> FlatIcon.ALL_WINDOWS
+        "keyboard" -> FlatIcon.KEYBOARD
+        "shield" -> FlatIcon.SHIELD_PRIVACY
+        "game" -> FlatIcon.GAMEPAD
+        else -> FlatIcon.SHORTCUT_BOLT
+    }
+
     private fun populateLeftShortcutRail(capsule: LiquidGlassCapsuleView) {
         val col = capsule.contentContainer
         col.removeAllViews()
@@ -1175,12 +1418,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         val inkColor = capsule.currentPrimaryInk()
 
         for (item in customShortcuts) {
-            val iconType = when (item.iconKey) {
-                "win" -> FlatIcon.WIN_KEY
-                "copy" -> FlatIcon.COPY
-                "paste" -> FlatIcon.PASTE
-                else -> FlatIcon.SHORTCUT_BOLT
-            }
+            val iconType = resolveShortcutFlatIcon(item.iconKey)
             val btn = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
@@ -1200,11 +1438,12 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
                 )
                 addView(TextView(this@RemoteDesktopActivity).apply {
                     text = item.label
-                    textSize = 9.2f
+                    textSize = 9.0f
                     setTypeface(null, Typeface.BOLD)
                     setTextColor(inkColor)
                     gravity = Gravity.CENTER
                     maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
                     setPadding(0, dp(3), 0, 0)
                 })
             }
@@ -1259,14 +1498,18 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         showFloatingFeedbackPill("${item.label} · ${item.describeCombo()}")
     }
 
+    /**
+     * v6.0.0 Redesigned Modern Flat 2D Left Shortcut Settings Page:
+     * - Clean dark flat cards with 2D FlatIconView badges (zero stock AlertDialog, zero emojis!)
+     * - One-tap 「改名」 + 2D icon customization for EVERY pinned shortcut
+     * - Instant reorder, preset grid, and custom modifier+key combo creator
+     */
     private fun showCustomShortcutEditorDialog() {
         customShortcutDialogShowing = true
         cancelAutoHideRailTimer()
 
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(12), dp(18), dp(8))
-        }
+        val p = ModernFlatDialog.palette(ModernDialogTheme.DARK)
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         val working = customShortcuts.toMutableList()
         val pinnedContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1275,40 +1518,79 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         fun rebuildEditorUi() {
             pinnedContainer.removeAllViews()
             pinnedContainer.addView(TextView(this).apply {
-                text = "当前左侧液态玻璃快捷键 (${working.size}/${CustomShortcutStore.MAX_PINNED_ITEMS}) · 设1~2个时对齐右侧边距并贴合摄像头下方"
-                textSize = 12f
-                setTextColor(Color.parseColor("#94A3B8"))
+                text = "当前已固定 (${working.size}/${CustomShortcutStore.MAX_PINNED_ITEMS}) · 点击「改名」可自定义名称与图标"
+                textSize = 11.8f
+                setTextColor(p.mutedColor)
                 setPadding(0, 0, 0, dp(8))
             })
 
             if (working.isEmpty()) {
                 pinnedContainer.addView(TextView(this).apply {
-                    text = "请从下方选择或新增至少 1 个快捷键"
-                    textSize = 12.5f
+                    text = "请从下方常用预设或自定义组合键中选择至少 1 个快捷键"
+                    textSize = 12.2f
                     setTextColor(Color.parseColor("#F59E0B"))
-                    setPadding(dp(4), dp(8), dp(4), dp(8))
+                    background = roundedBg(Color.parseColor("#2A2213"), 11, Color.parseColor("#4D3B19"))
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
                 })
             } else {
                 working.forEachIndexed { idx, item ->
                     val row = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
-                        background = roundedBg(Color.parseColor("#252B39"), 10, Color.parseColor("#3B4457"))
-                        setPadding(dp(12), dp(8), dp(8), dp(8))
+                        background = roundedBg(p.surfaceBg, 13, p.surfaceBorder)
+                        setPadding(dp(10), dp(9), dp(8), dp(9))
                     }
-                    row.addView(TextView(this).apply {
-                        text = "${item.label}   (${item.describeCombo()})"
-                        textSize = 13f
+                    val badge = FrameLayout(this).apply {
+                        background = roundedBg(p.accentSoftBg, 9)
+                        addView(
+                            FlatIconView(this@RemoteDesktopActivity, resolveShortcutFlatIcon(item.iconKey), Color.parseColor("#60A5FA"), 1.8f),
+                            FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER)
+                        )
+                    }
+                    row.addView(badge, LinearLayout.LayoutParams(dp(30), dp(30)).apply { rightMargin = dp(10) })
+
+                    val infoCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                    infoCol.addView(TextView(this).apply {
+                        text = item.label
+                        textSize = 13.5f
                         setTypeface(null, Typeface.BOLD)
-                        setTextColor(Color.WHITE)
-                    }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                        setTextColor(p.titleColor)
+                        maxLines = 1
+                    })
+                    infoCol.addView(TextView(this).apply {
+                        text = item.describeCombo()
+                        textSize = 11f
+                        setTextColor(p.mutedColor)
+                        maxLines = 1
+                    })
+                    row.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                    // Rename & icon edit pill
+                    row.addView(TextView(this).apply {
+                        text = "改名"
+                        textSize = 11.2f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.parseColor("#93C5FD"))
+                        background = roundedBg(p.accentSoftBg, 8)
+                        setPadding(dp(9), dp(5), dp(9), dp(5))
+                        setOnClickListener {
+                            showRenameShortcutDialog(item) { renamed ->
+                                working[idx] = renamed
+                                rebuildEditorUi()
+                            }
+                        }
+                    }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        rightMargin = dp(5)
+                    })
 
                     if (idx > 0) {
                         row.addView(TextView(this).apply {
                             text = "↑"
-                            textSize = 14f
-                            setTextColor(Color.parseColor("#93C5FD"))
+                            textSize = 13f
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(p.bodyColor)
                             gravity = Gravity.CENTER
+                            background = roundedBg(p.neutralBtnBg, 8, p.surfaceBorder)
                             setPadding(dp(8), dp(4), dp(8), dp(4))
                             setOnClickListener {
                                 val prev = working[idx - 1]
@@ -1316,30 +1598,34 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
                                 working[idx] = prev
                                 rebuildEditorUi()
                             }
+                        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            rightMargin = dp(5)
                         })
                     }
                     row.addView(TextView(this).apply {
                         text = "移除"
-                        textSize = 12f
+                        textSize = 11.2f
+                        setTypeface(null, Typeface.BOLD)
                         setTextColor(Color.parseColor("#FCA5A5"))
-                        setPadding(dp(8), dp(4), dp(6), dp(4))
+                        background = roundedBg(p.dangerSoftBg, 8)
+                        setPadding(dp(8), dp(5), dp(8), dp(5))
                         setOnClickListener {
                             working.removeAt(idx)
                             rebuildEditorUi()
                         }
                     })
                     pinnedContainer.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        bottomMargin = dp(6)
+                        bottomMargin = dp(7)
                     })
                 }
             }
 
-            // Rebuild preset quick-pick grid (4 columns)
+            // Preset quick-pick grid (4 columns)
             presetsContainer.removeAllViews()
             presetsContainer.addView(TextView(this).apply {
-                text = "常用一键快捷键预设（点击加入或取消）"
-                textSize = 12f
-                setTextColor(Color.parseColor("#94A3B8"))
+                text = "常用一键预设（轻点添加或取消）"
+                textSize = 11.8f
+                setTextColor(p.mutedColor)
                 setPadding(0, dp(10), 0, dp(8))
             })
 
@@ -1350,28 +1636,28 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
                 for (c in 0 until 4) {
                     val idx = i + c
                     if (idx < presets.size) {
-                        val p = presets[idx]
-                        val selected = working.any { it.id == p.id }
+                        val preset = presets[idx]
+                        val selected = working.any { it.id == preset.id }
                         val chip = TextView(this).apply {
-                            text = p.label
+                            text = preset.label
                             textSize = 12f
                             setTypeface(null, Typeface.BOLD)
                             gravity = Gravity.CENTER
-                            setTextColor(if (selected) Color.WHITE else Color.parseColor("#CBD5E1"))
+                            setTextColor(if (selected) Color.WHITE else p.bodyColor)
                             background = roundedBg(
-                                if (selected) Color.parseColor("#2563EB") else Color.parseColor("#1E2430"),
-                                9,
-                                if (selected) Color.parseColor("#60A5FA") else Color.parseColor("#334155")
+                                if (selected) p.accent else p.surfaceBg,
+                                10,
+                                if (selected) Color.parseColor("#60A5FA") else p.surfaceBorder
                             )
-                            setPadding(dp(4), dp(8), dp(4), dp(8))
+                            setPadding(dp(4), dp(9), dp(4), dp(9))
                             setOnClickListener {
                                 if (selected) {
-                                    working.removeAll { it.id == p.id }
+                                    working.removeAll { it.id == preset.id }
                                 } else {
                                     if (working.size >= CustomShortcutStore.MAX_PINNED_ITEMS) {
                                         Toast.makeText(this@RemoteDesktopActivity, "最多可放置 ${CustomShortcutStore.MAX_PINNED_ITEMS} 个快捷按键，请先移除一个", Toast.LENGTH_SHORT).show()
                                     } else {
-                                        working.add(p)
+                                        working.add(preset)
                                     }
                                 }
                                 rebuildEditorUi()
@@ -1391,14 +1677,11 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
             }
 
             // Custom Arbitrary Key Combo Button
-            val btnAddCustom = TextView(this).apply {
-                text = "＋ 添加自定义组合键（如 Ctrl+Shift+N / F12 等）"
-                textSize = 12.5f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#93C5FD"))
+            val btnAddCustom = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
-                background = roundedBg(Color.parseColor("#1C2740"), 10, Color.parseColor("#3B82F6"))
-                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = roundedBg(p.accentSoftBg, 12, Color.parseColor("#3B82F6"))
+                setPadding(dp(12), dp(11), dp(12), dp(11))
                 setOnClickListener {
                     if (working.size >= CustomShortcutStore.MAX_PINNED_ITEMS) {
                         Toast.makeText(this@RemoteDesktopActivity, "已满 ${CustomShortcutStore.MAX_PINNED_ITEMS} 个按键，请先移除一个再新增", Toast.LENGTH_SHORT).show()
@@ -1409,6 +1692,16 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
                         rebuildEditorUi()
                     }
                 }
+                addView(
+                    FlatIconView(this@RemoteDesktopActivity, FlatIcon.PLUS, Color.parseColor("#93C5FD"), 1.9f),
+                    LinearLayout.LayoutParams(dp(15), dp(15)).apply { rightMargin = dp(6) }
+                )
+                addView(TextView(this@RemoteDesktopActivity).apply {
+                    text = "新建自定义组合键（如 Ctrl+Shift+N / F12）"
+                    textSize = 12.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#93C5FD"))
+                })
             }
             presetsContainer.addView(btnAddCustom, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(6)
@@ -1419,95 +1712,231 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         root.addView(pinnedContainer)
         root.addView(presetsContainer)
 
-        val scroll = ScrollView(this).apply { addView(root) }
-        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("自定义一键快捷键")
-            .setView(scroll)
-            .setPositiveButton("保存生效") { _, _ ->
+        ModernFlatDialog.showCustom(
+            context = this,
+            theme = ModernDialogTheme.DARK,
+            title = "快捷键设置",
+            subtitle = "左下角快捷栏 · 自由增删、排序、改名与更换 2D 图标",
+            icon = FlatIcon.SHORTCUT_BOLT,
+            contentView = root,
+            maxWidthDp = 460,
+            positiveLabel = "保存生效",
+            onPositive = { dlg ->
                 val finalItems = if (working.isEmpty()) CustomShortcutStore.defaultItems() else working.toList()
                 customShortcuts = finalItems.toMutableList()
                 customShortcutStore.save(finalItems)
                 populateLeftShortcutRail(leftShortcutRail)
                 applyAsymmetricGlassRailHeights()
-                val tip = if (finalItems.size <= 2) {
-                    "已设为 ${finalItems.size} 个快捷键，已对齐右侧居中并自然贴合摄像头下方"
-                } else {
-                    "左侧快捷液态玻璃栏已更新 (${finalItems.size}个)"
-                }
-                Toast.makeText(this, tip, Toast.LENGTH_SHORT).show()
-            }
-            .setNeutralButton("恢复默认") { _, _ ->
+                Toast.makeText(this, "左侧快捷栏已更新 (${finalItems.size}个)", Toast.LENGTH_SHORT).show()
+                dlg.dismiss()
+            },
+            neutralLabel = "恢复默认",
+            onNeutral = { dlg ->
                 customShortcuts = customShortcutStore.resetToDefault().toMutableList()
                 populateLeftShortcutRail(leftShortcutRail)
                 applyAsymmetricGlassRailHeights()
                 Toast.makeText(this, "已恢复默认（Win / 复制 / 粘贴）", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("取消", null)
-            .setOnDismissListener {
+                dlg.dismiss()
+            },
+            negativeLabel = "取消",
+            onDismiss = {
                 customShortcutDialogShowing = false
                 notifyGlassRailTouched()
             }
-            .show()
+        )
+    }
+
+    private fun showRenameShortcutDialog(item: CustomShortcutItem, onRenamed: (CustomShortcutItem) -> Unit) {
+        val p = ModernFlatDialog.palette(ModernDialogTheme.DARK)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val edtName = ModernFlatDialog.makeStyledInput(
+            this,
+            ModernDialogTheme.DARK,
+            hintText = "输入自定义名称（最多 8 字）",
+            initialText = item.label
+        )
+        box.addView(edtName, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(12)
+        })
+
+        box.addView(TextView(this).apply {
+            text = "选择 2D 扁平图标"
+            textSize = 11.8f
+            setTextColor(p.mutedColor)
+            setPadding(0, 0, 0, dp(8))
+        })
+
+        val iconChoices = listOf(
+            "bolt" to FlatIcon.SHORTCUT_BOLT,
+            "win" to FlatIcon.WIN_KEY,
+            "copy" to FlatIcon.COPY,
+            "paste" to FlatIcon.PASTE,
+            "camera" to FlatIcon.CAMERA_SNAP,
+            "window" to FlatIcon.ALL_WINDOWS,
+            "keyboard" to FlatIcon.KEYBOARD,
+            "lock" to FlatIcon.LOCK,
+            "shield" to FlatIcon.SHIELD_PRIVACY,
+            "game" to FlatIcon.GAMEPAD
+        )
+        var pickedIconKey = item.iconKey
+        val iconViews = mutableMapOf<String, FrameLayout>()
+
+        fun refreshIconSelection() {
+            for ((k, frame) in iconViews) {
+                val active = k == pickedIconKey
+                frame.background = roundedBg(
+                    if (active) p.accent else p.surfaceBg,
+                    10,
+                    if (active) Color.parseColor("#60A5FA") else p.surfaceBorder
+                )
+            }
+        }
+
+        for (chunk in iconChoices.chunked(5)) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            chunk.forEachIndexed { idx, (key, icon) ->
+                val cell = FrameLayout(this).apply {
+                    addView(FlatIconView(this@RemoteDesktopActivity, icon, Color.WHITE, 1.85f), FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER))
+                    setOnClickListener {
+                        pickedIconKey = key
+                        refreshIconSelection()
+                    }
+                }
+                iconViews[key] = cell
+                row.addView(cell, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                    if (idx < chunk.lastIndex) rightMargin = dp(6)
+                })
+            }
+            box.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            })
+        }
+        refreshIconSelection()
+
+        ModernFlatDialog.showCustom(
+            context = this,
+            theme = ModernDialogTheme.DARK,
+            title = "修改快捷键名称",
+            subtitle = "触发按键：${item.describeCombo()}",
+            icon = FlatIcon.EDIT_PEN,
+            contentView = box,
+            positiveLabel = "确定修改",
+            onPositive = { dlg ->
+                val newName = edtName.text.toString().trim().take(8)
+                if (newName.isEmpty()) {
+                    Toast.makeText(this, "名称不能为空", Toast.LENGTH_SHORT).show()
+                    return@showCustom
+                }
+                onRenamed(item.copy(label = newName, iconKey = pickedIconKey))
+                dlg.dismiss()
+            },
+            negativeLabel = "取消"
+        )
     }
 
     private fun showCustomComboCreatorDialog(onCreated: (CustomShortcutItem) -> Unit) {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(6))
-        }
-        val edtLabel = EditText(this).apply {
-            hint = "按钮短名称（如 截图 / 刷新 / F5，最多4字）"
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#94A3B8"))
-            background = roundedBg(Color.parseColor("#252B39"), 9, Color.parseColor("#475569"))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
+        val p = ModernFlatDialog.palette(ModernDialogTheme.DARK)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val edtLabel = ModernFlatDialog.makeStyledInput(
+            this,
+            ModernDialogTheme.DARK,
+            hintText = "快捷键名称（如 截图 / 刷新 / 背包，最多 8 字）"
+        )
         box.addView(edtLabel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(12)
         })
 
         box.addView(TextView(this).apply {
             text = "修饰键（可多选）"
-            textSize = 12f
-            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 11.8f
+            setTextColor(p.mutedColor)
             setPadding(0, 0, 0, dp(6))
         })
+
+        var mods = 0
+        val modDefs = listOf(
+            "Ctrl" to CustomShortcutItem.MOD_CTRL,
+            "Alt" to CustomShortcutItem.MOD_ALT,
+            "Shift" to CustomShortcutItem.MOD_SHIFT,
+            "Win" to CustomShortcutItem.MOD_WIN
+        )
         val modRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val chkCtrl = CheckBox(this).apply { text = "Ctrl"; setTextColor(Color.WHITE) }
-        val chkAlt = CheckBox(this).apply { text = "Alt"; setTextColor(Color.WHITE) }
-        val chkShift = CheckBox(this).apply { text = "Shift"; setTextColor(Color.WHITE) }
-        val chkWin = CheckBox(this).apply { text = "Win"; setTextColor(Color.WHITE) }
-        for (c in listOf(chkCtrl, chkAlt, chkShift, chkWin)) {
-            modRow.addView(c, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val modChips = mutableListOf<Pair<Int, TextView>>()
+        fun refreshMods() {
+            for ((bit, tv) in modChips) {
+                val active = (mods and bit) != 0
+                tv.background = roundedBg(if (active) p.accent else p.surfaceBg, 10, if (active) Color.parseColor("#60A5FA") else p.surfaceBorder)
+                tv.setTextColor(if (active) Color.WHITE else p.bodyColor)
+            }
         }
+        modDefs.forEachIndexed { idx, (name, bit) ->
+            val tv = TextView(this).apply {
+                text = name
+                textSize = 12.5f
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(9), dp(4), dp(9))
+                setOnClickListener {
+                    mods = mods xor bit
+                    refreshMods()
+                }
+            }
+            modChips.add(bit to tv)
+            modRow.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (idx < modDefs.lastIndex) rightMargin = dp(6)
+            })
+        }
+        refreshMods()
         box.addView(modRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(12)
         })
 
         box.addView(TextView(this).apply {
             text = "主按键"
-            textSize = 12f
-            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 11.8f
+            setTextColor(p.mutedColor)
             setPadding(0, 0, 0, dp(6))
         })
         val keyList = CustomShortcutStore.selectableKeys()
-        val spinner = Spinner(this).apply {
-            adapter = ArrayAdapter(this@RemoteDesktopActivity, android.R.layout.simple_spinner_dropdown_item, keyList.map { it.first })
+        var selectedKeyIdx = 0
+        val txtPickedKey = TextView(this).apply {
+            text = keyList[0].first
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(p.titleColor)
         }
-        box.addView(spinner)
+        val keyPickerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(p.surfaceBg, 12, p.surfaceBorder)
+            setPadding(dp(13), dp(11), dp(13), dp(11))
+            addView(txtPickedKey, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(TextView(this@RemoteDesktopActivity).apply {
+                text = "点击更换"
+                textSize = 11.5f
+                setTextColor(Color.parseColor("#60A5FA"))
+            })
+            setOnClickListener {
+                showFlatKeyGridPicker("选择主按键", keyList) { idx ->
+                    selectedKeyIdx = idx
+                    txtPickedKey.text = keyList[idx].first
+                }
+            }
+        }
+        box.addView(keyPickerRow)
 
-        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("新增自定义组合键")
-            .setView(box)
-            .setPositiveButton("添加") { _, _ ->
-                var mods = 0
-                if (chkCtrl.isChecked) mods = mods or CustomShortcutItem.MOD_CTRL
-                if (chkAlt.isChecked) mods = mods or CustomShortcutItem.MOD_ALT
-                if (chkShift.isChecked) mods = mods or CustomShortcutItem.MOD_SHIFT
-                if (chkWin.isChecked) mods = mods or CustomShortcutItem.MOD_WIN
-                val (keyName, vk) = keyList[spinner.selectedItemPosition]
+        ModernFlatDialog.showCustom(
+            context = this,
+            theme = ModernDialogTheme.DARK,
+            title = "新建自定义组合键",
+            subtitle = "配置修饰键、主按键与显示名称",
+            icon = FlatIcon.KEYBOARD,
+            contentView = box,
+            positiveLabel = "添加",
+            onPositive = { dlg ->
+                val (keyName, vk) = keyList[selectedKeyIdx]
                 val rawLabel = edtLabel.text.toString().trim()
-                val finalLabel = if (rawLabel.isNotEmpty()) rawLabel.take(4) else keyName.substringBefore(" ").take(4)
+                val finalLabel = if (rawLabel.isNotEmpty()) rawLabel.take(8) else keyName.substringBefore(" ").take(8)
                 onCreated(
                     CustomShortcutItem(
                         id = "custom_${System.currentTimeMillis()}",
@@ -1518,9 +1947,408 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
                         iconKey = if (vk == HardwareInputMapper.VK_LWIN && mods == 0) "win" else "bolt"
                     )
                 )
+                dlg.dismiss()
+            },
+            negativeLabel = "取消"
+        )
+    }
+
+    private fun showFlatKeyGridPicker(title: String, keys: List<Pair<String, Int>>, onPicked: (Int) -> Unit) {
+        val p = ModernFlatDialog.palette(ModernDialogTheme.DARK)
+        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        var dlgRef: android.app.Dialog? = null
+        var i = 0
+        while (i < keys.size) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (c in 0 until 4) {
+                val idx = i + c
+                if (idx < keys.size) {
+                    val label = keys[idx].first.substringBefore(" (").replace("按键 ", "").replace("数字 ", "")
+                    val cell = TextView(this).apply {
+                        text = label
+                        textSize = 12f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(p.titleColor)
+                        gravity = Gravity.CENTER
+                        maxLines = 1
+                        background = roundedBg(p.surfaceBg, 9, p.surfaceBorder)
+                        setPadding(dp(4), dp(10), dp(4), dp(10))
+                        setOnClickListener {
+                            dlgRef?.dismiss()
+                            onPicked(idx)
+                        }
+                    }
+                    row.addView(cell, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (c < 3) rightMargin = dp(6)
+                    })
+                } else {
+                    row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+                }
             }
-            .setNegativeButton("取消", null)
-            .show()
+            grid.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            })
+            i += 4
+        }
+        dlgRef = ModernFlatDialog.showCustom(
+            context = this,
+            theme = ModernDialogTheme.DARK,
+            title = title,
+            icon = FlatIcon.KEYBOARD,
+            contentView = grid,
+            maxWidthDp = 460,
+            negativeLabel = "取消"
+        )
+    }
+
+    // ==================== v6.0.0 GAME MOUSE & TOUCH KEYMAP OVERLAY HELPERS ====================
+
+    private fun updateGameModeTogglePill() {
+        if (!::btnGameModeToggle.isInitialized) return
+        val inEdit = ::touchKeymapOverlay.isInitialized && touchKeymapOverlay.editMode
+        val shouldShow = !inEdit && (pcReportedRelativeMouse || gameMouseMode != "AUTO" || touchKeymapEnabled || pointerLockEnabled)
+        btnGameModeToggle.visibility = if (shouldShow) View.VISIBLE else View.GONE
+
+        val relActive = isEffectiveGameRelativeLookActive()
+        if (::touchKeymapOverlay.isInitialized) {
+            touchKeymapOverlay.handleFreeCameraLook = relActive
+            touchKeymapOverlay.lookSensitivity = gameMouseSensitivity
+        }
+        if (!shouldShow) return
+
+        val tint = if (relActive) Color.parseColor("#38BDF8") else Color.parseColor("#22C55E")
+        iconGameModeToggle.setIconType(if (relActive) FlatIcon.CROSSHAIR_AIM else FlatIcon.CURSOR_TARGET)
+        iconGameModeToggle.setTint(tint)
+        btnGameModeToggle.background = roundedBg(
+            Color.parseColor("#DF131824"),
+            18,
+            Color.argb(120, Color.red(tint), Color.green(tint), Color.blue(tint)),
+            1
+        )
+        txtGameModeToggle.text = when {
+            gameMouseMode == "RELATIVE" -> "3D 视野(锁定) · 点切光标"
+            gameMouseMode == "CURSOR" -> "仓库光标(锁定) · 点切视野"
+            relActive -> "3D 视野 · 点切光标"
+            else -> "光标点选 · 点切视野"
+        }
+    }
+
+    private fun onGameMouseModeApplied(toastMsg: String? = null) {
+        updateVirtualCursorVisual()
+        updateGameModeTogglePill()
+        session?.updateStreamConfig(hideRemoteCursor = shouldHideRemoteCursorNow())
+        persistCurrentHostProfile()
+        if (drawerVisible) syncDrawerState()
+        if (!toastMsg.isNullOrBlank()) {
+            showFloatingFeedbackPill(toastMsg, holdMs = 1400L)
+        }
+    }
+
+    private fun applyTouchKeymapStateToOverlay() {
+        if (!::touchKeymapOverlay.isInitialized) return
+        val prof = touchKeymapStore.getProfile(touchKeymapProfileId)
+        touchKeymapProfileId = prof.id
+        touchKeymapOverlay.setProfile(prof)
+        touchKeymapOverlay.overlayAlpha = touchKeymapAlpha
+        touchKeymapOverlay.lookSensitivity = gameMouseSensitivity
+        touchKeymapOverlay.handleFreeCameraLook = isEffectiveGameRelativeLookActive()
+        touchKeymapOverlay.visibility = if (touchKeymapEnabled) View.VISIBLE else View.GONE
+        updateGameModeTogglePill()
+    }
+
+    private fun buildKeymapEditToolbar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(Color.parseColor("#EB131824"), 18, Color.parseColor("#3B82F6"), 1)
+            setPadding(dp(12), dp(7), dp(8), dp(7))
+            isClickable = true
+        }
+        bar.addView(FlatIconView(this, FlatIcon.KEYMAP_BUTTONS, Color.parseColor("#38BDF8"), 1.8f),
+            LinearLayout.LayoutParams(dp(16), dp(16)).apply { rightMargin = dp(7) })
+        bar.addView(TextView(this).apply {
+            text = "拖拽调位置 · 点按键编辑"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(10) })
+
+        bar.addView(TextView(this).apply {
+            text = "+ 添加按键"
+            textSize = 11.8f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#93C5FD"))
+            background = roundedBg(Color.parseColor("#1E3A5F"), 10, Color.parseColor("#3B82F6"))
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setOnClickListener { showAddKeymapControlDialog() }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) })
+
+        bar.addView(TextView(this).apply {
+            text = "完成"
+            textSize = 11.8f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = roundedBg(Color.parseColor("#2563EB"), 10)
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+            setOnClickListener { setTouchKeymapEditMode(false) }
+        })
+        return bar
+    }
+
+    private fun setTouchKeymapEditMode(editing: Boolean) {
+        if (!::touchKeymapOverlay.isInitialized) return
+        if (editing) {
+            if (!touchKeymapEnabled) {
+                touchKeymapEnabled = true
+                applyTouchKeymapStateToOverlay()
+                persistCurrentHostProfile()
+            }
+            setDrawerVisible(false)
+            setKeyboardVisible(false)
+            touchKeymapOverlay.visibility = View.VISIBLE
+            touchKeymapOverlay.editMode = true
+            keymapEditBar.visibility = View.VISIBLE
+            updateGameModeTogglePill()
+            Toast.makeText(this, "进入按键布局编辑：拖拽任意按键调位置，点击按键改名/改键", Toast.LENGTH_SHORT).show()
+        } else {
+            touchKeymapOverlay.editMode = false
+            keymapEditBar.visibility = View.GONE
+            touchKeymapStore.upsertProfile(touchKeymapOverlay.getCurrentProfile())
+            updateGameModeTogglePill()
+            syncDrawerState()
+            showFloatingFeedbackPill("按键布局已保存", holdMs = 1100L)
+        }
+    }
+
+    private fun showAddKeymapControlDialog() {
+        ModernFlatDialog.showActionSheet(
+            context = this,
+            theme = ModernDialogTheme.DARK,
+            title = "添加屏幕映射按键",
+            subtitle = "新增后可自由拖拽到任意位置",
+            icon = FlatIcon.PLUS,
+            options = listOf(
+                ModernActionOption(FlatIcon.KEYBOARD, "键盘按键", "绑定任意 PC 键盘按键或组合键（如 E / R / F / Space / Tab）") {
+                    val created = TouchKeymapControl(
+                        id = "key_${System.currentTimeMillis()}",
+                        type = TouchKeymapControlType.KEY_BUTTON,
+                        label = "技能 E",
+                        xNorm = 0.56f,
+                        yNorm = 0.54f,
+                        sizeDp = 54,
+                        vk = 0x45
+                    )
+                    touchKeymapOverlay.addControl(created)
+                    showEditKeymapControlDialog(created)
+                },
+                ModernActionOption(FlatIcon.CROSSHAIR_AIM, "鼠标按键（左/右/中键）", "适合开火 / 开镜 / 普攻，支持按住同时滑动转视角压枪") {
+                    val created = TouchKeymapControl(
+                        id = "mouse_${System.currentTimeMillis()}",
+                        type = TouchKeymapControlType.MOUSE_BUTTON,
+                        label = "开火",
+                        xNorm = 0.78f,
+                        yNorm = 0.56f,
+                        sizeDp = 64,
+                        mouseButton = 1
+                    )
+                    touchKeymapOverlay.addControl(created)
+                    showEditKeymapControlDialog(created)
+                },
+                ModernActionOption(FlatIcon.GAMEPAD, "WASD 虚拟摇杆", "360° 触控摇杆映射 W/A/S/D，支持外推自动 Shift 冲刺") {
+                    val created = TouchKeymapControl(
+                        id = "wasd_${System.currentTimeMillis()}",
+                        type = TouchKeymapControlType.WASD_STICK,
+                        label = "移动",
+                        xNorm = 0.16f,
+                        yNorm = 0.70f,
+                        sizeDp = 122,
+                        outerSprint = true
+                    )
+                    touchKeymapOverlay.addControl(created)
+                    showEditKeymapControlDialog(created)
+                }
+            )
+        )
+    }
+
+    private fun showEditKeymapControlDialog(ctrl: TouchKeymapControl) {
+        val p = ModernFlatDialog.palette(ModernDialogTheme.DARK)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        val edtLabel = ModernFlatDialog.makeStyledInput(
+            this,
+            ModernDialogTheme.DARK,
+            hintText = "显示名称（最多 8 字）",
+            initialText = ctrl.label
+        )
+        box.addView(edtLabel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(12)
+        })
+
+        // Size selector pills
+        var pickedSize = ctrl.sizeDp
+        val sizeOptions = if (ctrl.type == TouchKeymapControlType.WASD_STICK) {
+            listOf("小" to 104, "标准" to 122, "大" to 140)
+        } else {
+            listOf("小" to 46, "标准" to 56, "大" to 68, "超大" to 82)
+        }
+        box.addView(TextView(this).apply {
+            text = "按键尺寸"
+            textSize = 11.8f
+            setTextColor(p.mutedColor)
+            setPadding(0, 0, 0, dp(6))
+        })
+        val sizeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val sizeChips = mutableListOf<Pair<Int, TextView>>()
+        fun refreshSizeChips() {
+            for ((sz, tv) in sizeChips) {
+                val active = pickedSize == sz
+                tv.background = roundedBg(if (active) p.accent else p.surfaceBg, 9, if (active) Color.parseColor("#60A5FA") else p.surfaceBorder)
+                tv.setTextColor(if (active) Color.WHITE else p.bodyColor)
+            }
+        }
+        sizeOptions.forEachIndexed { idx, (label, sz) ->
+            val tv = TextView(this).apply {
+                text = label
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+                setOnClickListener { pickedSize = sz; refreshSizeChips() }
+            }
+            sizeChips.add(sz to tv)
+            sizeRow.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (idx < sizeOptions.lastIndex) rightMargin = dp(6)
+            })
+        }
+        refreshSizeChips()
+        box.addView(sizeRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(12)
+        })
+
+        var pickedVk = ctrl.vk
+        var pickedMods = ctrl.modifiers
+        var pickedMouseBtn = ctrl.mouseButton
+        var pickedOuterSprint = ctrl.outerSprint
+
+        when (ctrl.type) {
+            TouchKeymapControlType.KEY_BUTTON -> {
+                val keyCatalog = TouchKeymapStore.bindableKeyCatalog()
+                val curIdx = keyCatalog.indexOfFirst { it.second == pickedVk }.coerceAtLeast(0)
+                val txtBoundKey = TextView(this).apply {
+                    text = keyCatalog[curIdx].first
+                    textSize = 13f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(p.titleColor)
+                }
+                box.addView(TextView(this).apply {
+                    text = "绑定 PC 按键"
+                    textSize = 11.8f
+                    setTextColor(p.mutedColor)
+                    setPadding(0, 0, 0, dp(6))
+                })
+                box.addView(LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = roundedBg(p.surfaceBg, 11, p.surfaceBorder)
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    addView(txtBoundKey, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(TextView(this@RemoteDesktopActivity).apply {
+                        text = "更换按键"
+                        textSize = 11.5f
+                        setTextColor(Color.parseColor("#60A5FA"))
+                    })
+                    setOnClickListener {
+                        showFlatKeyGridPicker("选择映射按键", keyCatalog) { i ->
+                            pickedVk = keyCatalog[i].second
+                            txtBoundKey.text = keyCatalog[i].first
+                        }
+                    }
+                })
+            }
+            TouchKeymapControlType.MOUSE_BUTTON -> {
+                box.addView(TextView(this).apply {
+                    text = "绑定鼠标按键"
+                    textSize = 11.8f
+                    setTextColor(p.mutedColor)
+                    setPadding(0, 0, 0, dp(6))
+                })
+                val mbRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                val mbChips = mutableListOf<Pair<Int, TextView>>()
+                fun refreshMb() {
+                    for ((code, tv) in mbChips) {
+                        val active = pickedMouseBtn == code
+                        tv.background = roundedBg(if (active) p.accent else p.surfaceBg, 9, if (active) Color.parseColor("#60A5FA") else p.surfaceBorder)
+                        tv.setTextColor(if (active) Color.WHITE else p.bodyColor)
+                    }
+                }
+                listOf("鼠标左键" to 1, "鼠标右键" to 2, "鼠标中键" to 3).forEachIndexed { idx, (label, code) ->
+                    val tv = TextView(this).apply {
+                        text = label
+                        textSize = 12f
+                        setTypeface(null, Typeface.BOLD)
+                        gravity = Gravity.CENTER
+                        setPadding(dp(4), dp(9), dp(4), dp(9))
+                        setOnClickListener { pickedMouseBtn = code; refreshMb() }
+                    }
+                    mbChips.add(code to tv)
+                    mbRow.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx < 2) rightMargin = dp(6)
+                    })
+                }
+                refreshMb()
+                box.addView(mbRow)
+            }
+            TouchKeymapControlType.WASD_STICK -> {
+                val swRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = roundedBg(p.surfaceBg, 11, p.surfaceBorder)
+                    setPadding(dp(12), dp(10), dp(10), dp(10))
+                }
+                swRow.addView(TextView(this).apply {
+                    text = "向前推至外圈自动按住 Shift 疾跑"
+                    textSize = 12.5f
+                    setTextColor(p.titleColor)
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                val swSprint = Switch(this).apply {
+                    isChecked = pickedOuterSprint
+                    setOnCheckedChangeListener { _, c -> pickedOuterSprint = c }
+                }
+                swRow.addView(swSprint)
+                box.addView(swRow)
+            }
+        }
+
+        ModernFlatDialog.showCustom(
+            context = this,
+            theme = ModernDialogTheme.DARK,
+            title = "编辑映射按键",
+            subtitle = "修改名称、大小或绑定的 PC 按键",
+            icon = FlatIcon.KEYMAP_BUTTONS,
+            contentView = box,
+            positiveLabel = "保存",
+            onPositive = { dlg ->
+                val newName = edtLabel.text.toString().trim().take(8).ifEmpty { ctrl.label }
+                touchKeymapOverlay.updateControl(
+                    ctrl.copy(
+                        label = newName,
+                        sizeDp = pickedSize,
+                        vk = pickedVk,
+                        modifiers = pickedMods,
+                        mouseButton = pickedMouseBtn,
+                        outerSprint = pickedOuterSprint
+                    )
+                )
+                dlg.dismiss()
+            },
+            neutralLabel = "删除按键",
+            onNeutral = { dlg ->
+                touchKeymapOverlay.removeControl(ctrl.id)
+                dlg.dismiss()
+            },
+            negativeLabel = "取消"
+        )
     }
 
     private fun buildMouseButtonsPad(): LinearLayout {
@@ -1583,7 +2411,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
     }
 
     private fun sendMouseAtActivePointer(action: Byte, button: Byte) {
-        if (inputMode == ControlInputMode.VIRTUAL_MOUSE && !pointerLockEnabled) {
+        if (inputMode == ControlInputMode.VIRTUAL_MOUSE && !isEffectiveGameRelativeLookActive()) {
             when (action) {
                 MouseAction.BUTTON_DOWN -> session?.sendMouse(MouseAction.BUTTON_DOWN, button, normX = vMouseNormX, normY = vMouseNormY)
                 MouseAction.BUTTON_UP -> session?.sendMouse(MouseAction.BUTTON_UP, button, normX = vMouseNormX, normY = vMouseNormY)
@@ -2161,7 +2989,18 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
             matchClientRes = matchClientResolution,
             virtualGamepad = virtualGamepadEnabled,
             vGamepadAlpha = virtualGamepadAlpha,
-            externalKbPrefs = externalKbProcessor.prefs
+            externalKbPrefs = externalKbProcessor.prefs,
+            streamPriorityMode = streamPriority,
+            fpsFloor = fpsPriorityFloor,
+            gameMouseModeVal = gameMouseMode,
+            gameMouseSensVal = gameMouseSensitivity,
+            pcGameRelativeActive = pcReportedRelativeMouse,
+            touchKeymapEnabled = touchKeymapEnabled,
+            touchKeymapAlphaVal = touchKeymapAlpha,
+            activeKeymapId = touchKeymapProfileId,
+            allKeymapProfiles = if (::touchKeymapStore.isInitialized) touchKeymapStore.loadProfiles() else emptyList(),
+            autoUnlockOn = autoUnlockEnabled,
+            hasAutoUnlockPwd = autoUnlockPassword.isNotBlank()
         )
         operationDrawer.updateSessionBanner(currentStatus, hostName, lastStats)
     }
@@ -2322,7 +3161,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
     }
 
     private fun updateVirtualCursorVisual() {
-        if (inputMode != ControlInputMode.VIRTUAL_MOUSE || pointerLockEnabled) {
+        if (inputMode != ControlInputMode.VIRTUAL_MOUSE || isEffectiveGameRelativeLookActive()) {
             virtualCursorView.visibility = View.GONE
             return
         }
@@ -2504,7 +3343,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
                 threeFingerHandled = false
                 cancelLongPress()
 
-                if (!viewOnlyMode && !pointerLockEnabled) {
+                if (!viewOnlyMode && !isEffectiveGameRelativeLookActive()) {
                     val runnable = Runnable {
                         if (!hasMovedSignificantly && activePointerCount == 1 && maxPointersInGesture == 1) {
                             vibrateTiny()
@@ -2675,7 +3514,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
                                 applyViewportTransform()
                                 showZoomPill(zoomScale)
                                 // Keep Virtual Mouse smoothly inside visible zoomed viewport so next move never jumps!
-                                if (inputMode == ControlInputMode.VIRTUAL_MOUSE && !pointerLockEnabled) {
+                                if (inputMode == ControlInputMode.VIRTUAL_MOUSE && !isEffectiveGameRelativeLookActive()) {
                                     clampVirtualCursorToVisibleViewport()
                                     updateVirtualCursorVisual()
                                 }
@@ -2752,7 +3591,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
                     if (!hasMovedSignificantly && hypot(ev.x - downX, ev.y - downY) > dp(6)) {
                         hasMovedSignificantly = true
                         cancelLongPress()
-                        if (!viewOnlyMode && !pointerLockEnabled && inputMode == ControlInputMode.DIRECT_TOUCH) {
+                        if (!viewOnlyMode && !isEffectiveGameRelativeLookActive() && inputMode == ControlInputMode.DIRECT_TOUCH) {
                             val (nx, ny) = screenToNormalized(downX, downY)
                             session?.sendMouse(MouseAction.BUTTON_DOWN, MouseButton.LEFT, normX = nx, normY = ny)
                             isDraggingMouseLeft = true
@@ -2764,12 +3603,14 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
                             panX += dx; panY += dy
                             applyViewportTransform()
                         }
-                    } else if (pointerLockEnabled) {
-                        val gain = 1.8f * computePointerGain(dx, dy, dtMs)
+                    } else if (isEffectiveGameRelativeLookActive()) {
+                        // Crisp DPI-normalized linear 360° camera look for 3D games & FPS pointer lock!
+                        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                        val gain = (2.6f / density) * gameMouseSensitivity
                         trackpadRemX += dx * gain
                         trackpadRemY += dy * gain
-                        val rdx = trackpadRemX.toInt().coerceIn(-450, 450)
-                        val rdy = trackpadRemY.toInt().coerceIn(-450, 450)
+                        val rdx = trackpadRemX.toInt().coerceIn(-500, 500)
+                        val rdy = trackpadRemY.toInt().coerceIn(-500, 500)
                         trackpadRemX -= rdx; trackpadRemY -= rdy
                         if (rdx != 0 || rdy != 0) {
                             session?.sendMouse(MouseAction.MOVE_RELATIVE, relDx = rdx.toShort(), relDy = rdy.toShort())
@@ -2835,7 +3676,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
                     twoFingerMode == TwoFingerIntent.UNDECIDED &&
                     (System.currentTimeMillis() - twoFingerStartTime) < 280
                 ) {
-                    if (inputMode == ControlInputMode.DIRECT_TOUCH) {
+                    if (inputMode == ControlInputMode.DIRECT_TOUCH && !isEffectiveGameRelativeLookActive()) {
                         val (nx, ny) = screenToNormalized(twoFingerStartMidX, twoFingerStartMidY)
                         session?.sendMouse(MouseAction.CLICK_ABSOLUTE, MouseButton.RIGHT, normX = nx, normY = ny)
                     } else {
@@ -2853,7 +3694,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
                 } else if (!viewOnlyMode && activePointerCount == 1 && maxPointersInGesture == 1 && !hasMovedSignificantly && action == MotionEvent.ACTION_UP) {
                     val now = System.currentTimeMillis()
                     val isQuickDoubleTap = (now - lastTapUpTime) < 260 && hypot(ev.x - lastTapUpX, ev.y - lastTapUpY) < dp(32)
-                    if (pointerLockEnabled || inputMode == ControlInputMode.TRACKPAD || inputMode == ControlInputMode.VIRTUAL_MOUSE) {
+                    if (isEffectiveGameRelativeLookActive() || inputMode == ControlInputMode.TRACKPAD || inputMode == ControlInputMode.VIRTUAL_MOUSE) {
                         if (isQuickDoubleTap) {
                             sendMouseAtActivePointer(MouseAction.DOUBLE_CLICK_CURRENT, MouseButton.LEFT)
                             lastTapUpTime = 0L
@@ -2960,6 +3801,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         if (event.keyCode == KeyEvent.KEYCODE_BACK && !GamepadController.isGamepadSource(event.source)) {
             if (event.action == KeyEvent.ACTION_UP) {
                 when {
+                    ::touchKeymapOverlay.isInitialized && touchKeymapOverlay.editMode -> setTouchKeymapEditMode(false)
                     drawerVisible -> setDrawerVisible(false)
                     keyboardVisible -> setKeyboardVisible(false)
                     pointerLockEnabled -> {
@@ -2989,16 +3831,20 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
     }
 
     private fun confirmExitDialog() {
-        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("退出远程控制")
-            .setMessage("确定要断开与 $hostName 的连接吗？")
-            .setPositiveButton("断开退出") { _, _ ->
-                persistCurrentHostProfile()
-                session?.disconnect()
-                finish()
-            }
-            .setNegativeButton("继续使用", null)
-            .show()
+        ModernFlatDialog.showConfirm(
+            context = this,
+            theme = ModernDialogTheme.DARK,
+            title = "退出远程控制",
+            message = "确定要断开与 $hostName 的连接并返回设备列表吗？",
+            icon = FlatIcon.EXIT_REMOTE,
+            positiveLabel = "断开退出",
+            negativeLabel = "继续使用",
+            danger = true
+        ) {
+            persistCurrentHostProfile()
+            session?.disconnect()
+            finish()
+        }
     }
 
     // ==================== DRAWER CALLBACKS (AUTO-SAVED PER PC!) ====================
@@ -3138,6 +3984,14 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         txtLoadingTitle.text = "切换连接通道"
         txtLoadingSub.text = if (enabled) "正在切换至安全中转连接..." else "正在切回自动优选连接..."
         session?.disconnect()
+        StreamPerfLogger.startNewSession(
+            context = applicationContext,
+            hostLabel = "$hostName ($hostIp:$hostPort id=$deviceId)",
+            requestedSummary = "maxW=$currentMaxWidth fps=$currentFps br=${currentBitrateKbps}k codec=$currentCodec " +
+                "prio=$streamPriority floor=$fpsPriorityFloor 444=$color444Enabled hdr=$hdrEnabled audio=$audioEnabled " +
+                "forceRelay=$forceCloudRelaySession useRendezvous=$useRelayRendezvous",
+            displaySummary = buildDisplayModesSummary()
+        )
         startSession()
     }
 
@@ -3273,6 +4127,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
     override fun onTogglePointerLock(enabled: Boolean) {
         pointerLockEnabled = enabled
         updateVirtualCursorVisual()
+        updateGameModeTogglePill()
         persistCurrentHostProfile()
         updatePointerCaptureState()
         Toast.makeText(
@@ -3312,66 +4167,89 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
             return
         }
         setDrawerVisible(false)
-        // Wake display & trigger Windows SAS / dismiss lock screen curtain first!
-        session?.sendShortcut("UNLOCK_SCREEN")
 
-        val prefs = getSharedPreferences("landesk_unlock_vault", Context.MODE_PRIVATE)
-        val key = "winpin_${deviceId.ifBlank { hostIp }}"
-        val savedWinPin = prefs.getString(key, "") ?: ""
-
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(4))
-        }
-        val hintTv = TextView(this).apply {
-            text = "已唤醒锁屏界面。输入 Windows 开机 PIN 或密码即可直接解锁桌面（仅保存在本机，可随时清除）："
-            textSize = 12f
-            setTextColor(UiColors.TEXT_SECONDARY)
+        val p = ModernFlatDialog.palette(ModernDialogTheme.DARK)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(TextView(this).apply {
+            text = "输入 Windows 开机 PIN 或登录密码后点击解锁。开启自动输密后，以后每次远程连到锁屏界面都会自动输入密码进入桌面："
+            textSize = 12.2f
+            setTextColor(p.bodyColor)
+            setLineSpacing(dp(3).toFloat(), 1f)
             setPadding(0, 0, 0, dp(10))
-        }
-        val edtWinPin = EditText(this).apply {
-            hint = "Windows 锁屏 PIN 或登录密码"
-            setText(savedWinPin)
-            setHintTextColor(UiColors.TEXT_SECONDARY)
-            setTextColor(UiColors.TEXT_PRIMARY)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            background = roundedBg(UiColors.BG_CARD_ALT, 10, UiColors.BORDER)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
-        val chkSave = CheckBox(this).apply {
-            text = "记住本机锁屏密码（下次点一下自动解锁）"
-            setTextColor(UiColors.TEXT_PRIMARY)
-            isChecked = savedWinPin.isNotEmpty()
-            setPadding(0, dp(10), 0, 0)
-        }
-        box.addView(hintTv)
-        box.addView(edtWinPin)
-        box.addView(chkSave)
+        })
 
-        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("🔓 解锁 Windows 锁屏")
-            .setView(box)
-            .setPositiveButton("发送并回车解锁") { _, _ ->
+        val edtWinPin = ModernFlatDialog.makeStyledInput(
+            this,
+            ModernDialogTheme.DARK,
+            hintText = "Windows 锁屏 PIN 或登录密码",
+            initialText = autoUnlockPassword,
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        )
+        box.addView(edtWinPin, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(10)
+        })
+
+        var saveForAutoUnlock = autoUnlockEnabled || autoUnlockPassword.isNotBlank()
+        val swRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(p.surfaceBg, 12, p.surfaceBorder)
+            setPadding(dp(12), dp(10), dp(10), dp(10))
+        }
+        swRow.addView(TextView(this).apply {
+            text = "记住密码，下次进入锁屏时自动输入并解锁"
+            textSize = 12.5f
+            setTextColor(p.titleColor)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        swRow.addView(Switch(this).apply {
+            isChecked = saveForAutoUnlock
+            setOnCheckedChangeListener { _, checked -> saveForAutoUnlock = checked }
+        })
+        box.addView(swRow)
+
+        ModernFlatDialog.showCustom(
+            context = this,
+            theme = ModernDialogTheme.DARK,
+            title = "解锁 Windows 锁屏",
+            subtitle = "支持 Windows Hello PIN 与账号密码自动登录",
+            icon = FlatIcon.UNLOCK,
+            contentView = box,
+            positiveLabel = "立即解锁",
+            onPositive = { dlg ->
                 val pwd = edtWinPin.text.toString()
-                if (chkSave.isChecked && pwd.isNotEmpty()) {
-                    prefs.edit().putString(key, pwd).apply()
+                if (pwd.isEmpty()) {
+                    Toast.makeText(this, "请先输入 Windows 锁屏密码或 PIN", Toast.LENGTH_SHORT).show()
+                    return@showCustom
+                }
+                if (saveForAutoUnlock) {
+                    autoUnlockEnabled = true
+                    autoUnlockPassword = pwd
                 } else {
-                    prefs.edit().remove(key).apply()
+                    autoUnlockEnabled = false
+                    autoUnlockPassword = ""
                 }
-                if (pwd.isNotEmpty()) {
-                    session?.sendShortcut("UNLOCK_SCREEN")
-                    mainHandler.postDelayed({
-                        session?.sendUnicodeText(pwd + "\n")
-                        Toast.makeText(this, "已发送解锁密码到锁屏界面", Toast.LENGTH_SHORT).show()
-                    }, 380)
-                }
-            }
-            .setNeutralButton("仅唤醒 / Ctrl+Alt+Del") { _, _ ->
+                persistCurrentHostProfile()
+                syncDrawerState()
+                session?.updateStreamConfig(
+                    autoUnlockPassword = pwd,
+                    autoUnlockNow = true,
+                    saveAutoUnlockOnHost = saveForAutoUnlock
+                )
+                Toast.makeText(
+                    this,
+                    if (saveForAutoUnlock) "已发送锁屏自动解锁并记住密码（下次连接自动进入桌面）" else "已发送锁屏解锁指令",
+                    Toast.LENGTH_LONG
+                ).show()
+                dlg.dismiss()
+            },
+            neutralLabel = "仅唤醒锁屏",
+            onNeutral = { dlg ->
                 session?.sendShortcut("UNLOCK_SCREEN")
-                Toast.makeText(this, "已发送 Ctrl+Alt+Del 唤醒锁屏", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("取消", null)
-            .show()
+                Toast.makeText(this, "已发送唤醒锁屏指令", Toast.LENGTH_SHORT).show()
+                dlg.dismiss()
+            },
+            negativeLabel = "取消"
+        )
     }
 
     override fun onTogglePrivacyScreen(enabled: Boolean) {
@@ -3407,13 +4285,28 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
             val dm = resources.displayMetrics
             val w = maxOf(dm.widthPixels, dm.heightPixels)
             val h = minOf(dm.widthPixels, dm.heightPixels)
-            session?.updateStreamConfig(matchClientWidth = w, matchClientHeight = h)
-            Toast.makeText(this, "正在匹配手机分辨率 (${w}×${h})...", Toast.LENGTH_SHORT).show()
+            // UU-Remote-style phone-native encode matching: align encode MaxWidth to phone physical display
+            // so PC GPU doesn't waste 3x VCN bandwidth encoding 4K pixels invisible on a 1200p/1440p phone!
+            val phoneEncodeMaxW = when {
+                w >= 3200 -> 3840
+                w >= 2200 -> 2560
+                else -> 1920
+            }
+            if (currentMaxWidth > phoneEncodeMaxW) {
+                currentMaxWidth = phoneEncodeMaxW
+            }
+            session?.updateStreamConfig(
+                maxWidth = currentMaxWidth,
+                matchClientWidth = w,
+                matchClientHeight = h
+            )
+            Toast.makeText(this, "已匹配手机屏幕 (${w}×${h} · 编码 ${currentMaxWidth}p 满帧)", Toast.LENGTH_SHORT).show()
         } else {
             session?.updateStreamConfig(restoreDisplayMode = true)
             Toast.makeText(this, "正在恢复电脑原生分辨率...", Toast.LENGTH_SHORT).show()
         }
         persistCurrentHostProfile()
+        syncDrawerState()
     }
 
     override fun onToggleVirtualGamepad(enabled: Boolean) {
@@ -3423,7 +4316,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         persistCurrentHostProfile()
         Toast.makeText(
             this,
-            if (enabled) "🕹️ 屏幕虚拟 Xbox 手柄已开启（支持双摇杆+多点触控）" else "屏幕虚拟手柄已关闭",
+            if (enabled) "屏幕虚拟 Xbox 手柄已开启（支持双摇杆+多点触控）" else "屏幕虚拟手柄已关闭",
             Toast.LENGTH_SHORT
         ).show()
     }
@@ -3465,11 +4358,162 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         }
     }
 
+    override fun onUpdateStreamPriority(priority: String, fpsFloor: Int) {
+        val prevPrio = streamPriority
+        streamPriority = if (priority.equals("fps", ignoreCase = true)) "fps" else "quality"
+        // If user switches to FPS Priority while targeting 120/144fps and floor was still the old 60fps default,
+        // automatically raise the protection floor to 100fps (or 80fps at 90Hz) so 120fps is genuinely protected!
+        val smartFloor = if (streamPriority == "fps" && prevPrio != "fps" && fpsFloor == 60 && currentFps >= 90) {
+            if (currentFps >= 120) 100 else 80
+        } else {
+            fpsFloor
+        }
+        fpsPriorityFloor = smartFloor.coerceIn(24, 144)
+        session?.updateStreamConfig(
+            streamPriority = streamPriority,
+            fpsPriorityFloor = fpsPriorityFloor
+        )
+        persistCurrentHostProfile()
+        syncDrawerState()
+        val msg = if (streamPriority == "fps") {
+            "帧率优先已开启：自动优化码率/分辨率保底 ${fpsPriorityFloor}fps"
+        } else {
+            "已切换为画质优先模式"
+        }
+        showFloatingFeedbackPill(msg, holdMs = 1400L)
+    }
+
+    override fun onUpdateGameMouseSettings(mode: String, sensitivity: Float) {
+        gameMouseMode = when (mode.uppercase()) {
+            "RELATIVE", "CURSOR", "AUTO" -> mode.uppercase()
+            else -> "AUTO"
+        }
+        gameMouseSensitivity = sensitivity.coerceIn(0.30f, 3.00f)
+        onGameMouseModeApplied()
+    }
+
+    override fun onToggleTouchKeymap(enabled: Boolean) {
+        touchKeymapEnabled = enabled
+        if (!enabled && ::touchKeymapOverlay.isInitialized) {
+            touchKeymapOverlay.editMode = false
+            keymapEditBar.visibility = View.GONE
+            touchKeymapOverlay.releaseAll()
+        }
+        applyTouchKeymapStateToOverlay()
+        persistCurrentHostProfile()
+        syncDrawerState()
+        showFloatingFeedbackPill(
+            if (enabled) "按键映射已开启（支持多指移动+压枪）" else "按键映射已关闭",
+            holdMs = 1200L
+        )
+    }
+
+    override fun onSelectTouchKeymapProfile(profileId: String) {
+        touchKeymapProfileId = profileId
+        applyTouchKeymapStateToOverlay()
+        persistCurrentHostProfile()
+        syncDrawerState()
+    }
+
+    override fun onTouchKeymapAlphaChanged(alpha: Float) {
+        touchKeymapAlpha = alpha.coerceIn(0.20f, 0.95f)
+        if (::touchKeymapOverlay.isInitialized) {
+            touchKeymapOverlay.overlayAlpha = touchKeymapAlpha
+        }
+        persistCurrentHostProfile()
+    }
+
+    override fun onEnterTouchKeymapEditMode() {
+        setTouchKeymapEditMode(true)
+    }
+
+    override fun onCreateTouchKeymapProfile(name: String) {
+        val clean = name.trim().take(16).ifEmpty { "自定义方案" }
+        val base = touchKeymapStore.getProfile(touchKeymapProfileId)
+        val created = TouchKeymapProfile(
+            id = "km_${System.currentTimeMillis()}",
+            name = clean,
+            controls = base.controls
+        )
+        touchKeymapStore.upsertProfile(created)
+        touchKeymapProfileId = created.id
+        applyTouchKeymapStateToOverlay()
+        persistCurrentHostProfile()
+        syncDrawerState()
+        Toast.makeText(this, "已新建按键方案「$clean」", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onRenameTouchKeymapProfile(profileId: String, newName: String) {
+        val clean = newName.trim().take(16)
+        if (clean.isEmpty()) return
+        val prof = touchKeymapStore.getProfile(profileId)
+        touchKeymapStore.upsertProfile(prof.copy(name = clean))
+        if (touchKeymapProfileId == profileId) applyTouchKeymapStateToOverlay()
+        syncDrawerState()
+        Toast.makeText(this, "方案已重命名为「$clean」", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onDeleteTouchKeymapProfile(profileId: String) {
+        val remain = touchKeymapStore.deleteProfile(profileId)
+        if (touchKeymapProfileId == profileId || remain.none { it.id == touchKeymapProfileId }) {
+            touchKeymapProfileId = remain.first().id
+        }
+        applyTouchKeymapStateToOverlay()
+        persistCurrentHostProfile()
+        syncDrawerState()
+        Toast.makeText(this, "已删除按键方案", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onResetTouchKeymapProfile(profileId: String) {
+        touchKeymapStore.resetProfileToDefault(profileId)
+        if (touchKeymapProfileId == profileId) applyTouchKeymapStateToOverlay()
+        syncDrawerState()
+        Toast.makeText(this, "已重置该按键映射方案为默认布局", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onUpdateAutoUnlockSettings(enabled: Boolean, password: String?, triggerNow: Boolean) {
+        autoUnlockEnabled = enabled
+        if (password != null) {
+            autoUnlockPassword = password
+        }
+        persistCurrentHostProfile()
+        syncDrawerState()
+        if (enabled && autoUnlockPassword.isNotBlank()) {
+            session?.updateStreamConfig(
+                autoUnlockPassword = autoUnlockPassword,
+                autoUnlockNow = triggerNow,
+                saveAutoUnlockOnHost = true
+            )
+        } else if (!enabled) {
+            session?.updateStreamConfig(
+                autoUnlockPassword = "",
+                autoUnlockNow = false,
+                saveAutoUnlockOnHost = true
+            )
+        }
+        Toast.makeText(
+            this,
+            when {
+                triggerNow -> "已发送开机/锁屏自动解锁密码"
+                enabled && autoUnlockPassword.isNotBlank() -> "开机/锁屏自动输密已开启（下次进入锁屏将自动输入进入桌面）"
+                enabled -> "自动输密已开启，请设置 Windows 锁屏密码"
+                else -> "开机/锁屏自动输密已关闭"
+            },
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    override fun onOpenPerfLog() {
+        setDrawerVisible(false)
+        PerfLogDialog.show(this, ModernDialogTheme.DARK)
+    }
+
     override fun onCloseDrawer() = setDrawerVisible(false)
 
     // ==================== SURFACEVIEW & SESSION CALLBACKS ====================
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        StreamPerfLogger.logEvent("SURFACE", "created valid=${holder.surface?.isValid}")
         applySurfaceFrameRate(holder.surface, currentFps)
         videoDecoder.setSurface(holder.surface)
         session?.requestKeyframe()
@@ -3477,6 +4521,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        StreamPerfLogger.logEvent("SURFACE", "changed ${width}x${height} fmt=$format")
         applySurfaceFrameRate(holder.surface, currentFps)
         videoDecoder.setSurface(holder.surface)
     }
@@ -3499,45 +4544,63 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         this.hostName = hostName
         if (deviceId.isNotEmpty()) this.deviceId = deviceId
 
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(4))
-        }
-        val input = EditText(this).apply {
-            hint = "请输入电脑端显示的 6 位密码"
-            setHintTextColor(UiColors.TEXT_SECONDARY)
-            setTextColor(UiColors.TEXT_PRIMARY)
+        val p = ModernFlatDialog.palette(ModernDialogTheme.DARK)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val input = ModernFlatDialog.makeStyledInput(
+            this,
+            ModernDialogTheme.DARK,
+            hintText = "请输入电脑端显示的 6 位连接密码",
             inputType = InputType.TYPE_CLASS_NUMBER
+        ).apply {
             textSize = 18f
             gravity = Gravity.CENTER
-            background = roundedBg(UiColors.BG_CARD_ALT, 10, UiColors.BORDER)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
         }
-        val chkRemember = CheckBox(this).apply {
-            text = "记住此电脑密码 (下次打开一键直连)"
-            setTextColor(UiColors.TEXT_PRIMARY)
-            isChecked = true
-            setPadding(0, dp(10), 0, 0)
-        }
-        box.addView(input)
-        box.addView(chkRemember)
+        box.addView(input, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(10)
+        })
 
-        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("连接到 $hostName")
-            .setView(box)
-            .setCancelable(false)
-            .setPositiveButton("验证连接") { _, _ ->
+        var rememberPin = true
+        val swRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(p.surfaceBg, 11, p.surfaceBorder)
+            setPadding(dp(12), dp(9), dp(10), dp(9))
+        }
+        swRow.addView(TextView(this).apply {
+            text = "记住此电脑密码（下次打开一键直连）"
+            textSize = 12.5f
+            setTextColor(p.titleColor)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        swRow.addView(Switch(this).apply {
+            isChecked = true
+            setOnCheckedChangeListener { _, checked -> rememberPin = checked }
+        })
+        box.addView(swRow)
+
+        ModernFlatDialog.showCustom(
+            context = this,
+            theme = ModernDialogTheme.DARK,
+            title = "连接到 $hostName",
+            subtitle = "身份安全校验",
+            icon = FlatIcon.KEY_CREDENTIAL,
+            contentView = box,
+            cancelable = false,
+            positiveLabel = "验证连接",
+            onPositive = { dlg ->
                 val entered = input.text.toString().trim()
-                lastEnteredPin = if (chkRemember.isChecked) entered else ""
+                lastEnteredPin = if (rememberPin) entered else ""
                 txtLoadingTitle.text = "验证中..."
                 txtLoadingSub.text = "正在核对 6 位连接密码"
                 session?.submitPin(entered)
-            }
-            .setNegativeButton("取消") { _, _ ->
+                dlg.dismiss()
+            },
+            negativeLabel = "取消",
+            onNegative = { dlg ->
+                dlg.dismiss()
                 session?.disconnect()
                 finish()
             }
-            .show()
+        )
     }
 
     override fun onConnected(ack: HelloAck) {
@@ -3558,14 +4621,23 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         val hadWeakKey = prevId.isBlank() || prevId.startsWith("tcp-", ignoreCase = true) ||
             prevName.startsWith("PC (", ignoreCase = true)
         var needStreamPatch = false
+        var needAutoUnlockPatch = false
         if (hadWeakKey && profileStore.hasSavedProfile(deviceId, hostIp, hostName)) {
-            val prevW = currentMaxWidth; val prevFps = currentFps; val prevBr = currentBitrateKbps; val prevCodec = currentCodec; val prevDisp = activeDisplayId
+            val prevW = currentMaxWidth; val prevFps = currentFps; val prevBr = currentBitrateKbps
+            val prevCodec = currentCodec; val prevDisp = activeDisplayId
+            val prevPrio = streamPriority; val prevFloor = fpsPriorityFloor
+            val prevUnlockPwd = autoUnlockPassword; val prevUnlockOn = autoUnlockEnabled
             applyLoadedProfile(profileStore.load(deviceId, hostIp, hostName))
             mouseButtonPad.visibility = if (showMouseButtons) View.VISIBLE else View.GONE
             txtLeftHud.visibility = if (showLeftHud) View.VISIBLE else View.GONE
             virtualCursorView.setStyleAndSize(virtualCursorStyle, virtualCursorSize)
+            applyTouchKeymapStateToOverlay()
             audioPlayer.muted = !audioEnabled
-            needStreamPatch = (prevW != currentMaxWidth || prevFps != currentFps || prevBr != currentBitrateKbps || prevCodec != currentCodec || prevDisp != activeDisplayId)
+            needStreamPatch = (prevW != currentMaxWidth || prevFps != currentFps || prevBr != currentBitrateKbps ||
+                prevCodec != currentCodec || prevDisp != activeDisplayId ||
+                prevPrio != streamPriority || prevFloor != fpsPriorityFloor)
+            needAutoUnlockPatch = (autoUnlockEnabled && autoUnlockPassword.isNotBlank() &&
+                (prevUnlockPwd != autoUnlockPassword || !prevUnlockOn))
         }
 
         // Validate saved activeDisplayId against connected displays
@@ -3579,7 +4651,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         val clientLandW = maxOf(dm.widthPixels, dm.heightPixels)
         val clientLandH = minOf(dm.widthPixels, dm.heightPixels)
 
-        if (needStreamPatch || wantSwitchDisp || wantHideRemoteCursor || !clipboardSyncEnabled ||
+        if (needStreamPatch || needAutoUnlockPatch || wantSwitchDisp || wantHideRemoteCursor || !clipboardSyncEnabled ||
             color444Enabled || hdrEnabled || privacyScreenEnabled || muteHostAudio || wantMatchRes
         ) {
             session?.updateStreamConfig(
@@ -3596,7 +4668,12 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
                 privacyScreen = if (privacyScreenEnabled && !viewOnlyMode) true else null,
                 muteHostAudio = if (muteHostAudio && !viewOnlyMode) true else null,
                 matchClientWidth = if (wantMatchRes) clientLandW else null,
-                matchClientHeight = if (wantMatchRes) clientLandH else null
+                matchClientHeight = if (wantMatchRes) clientLandH else null,
+                streamPriority = if (needStreamPatch) streamPriority else null,
+                fpsPriorityFloor = if (needStreamPatch) fpsPriorityFloor else null,
+                autoUnlockPassword = if (needAutoUnlockPatch && sessionType == "personal") autoUnlockPassword else null,
+                autoUnlockNow = if (needAutoUnlockPatch && sessionType == "personal") true else null,
+                saveAutoUnlockOnHost = if (needAutoUnlockPatch && sessionType == "personal") true else null
             )
         }
 
@@ -3624,9 +4701,10 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
             showHostNotice("提示：电脑端当前为标准权限，若要操控游戏或管理员窗口，请在电脑端点击「以管理员模式重启」", 5000L)
         } else if (GamepadController.listConnectedGamepads().isNotEmpty()) {
             val driverTip = if (ack.capabilities?.hasVirtualGamepadDriver == true) "已直通电脑 Xbox 360 手柄" else "已自动启用键鼠映射"
-            Toast.makeText(this, "🎮 检测到实体手柄，$driverTip", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "检测到实体手柄，$driverTip", Toast.LENGTH_LONG).show()
         }
 
+        updateGameModeTogglePill()
         syncDrawerState()
         applyPreferredHighRefreshRate(currentFps)
         applyViewportTransform()
@@ -3642,16 +4720,48 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
     }
 
     override fun onCursorShapeUpdated(shape: CursorShapeData) {
+        val relChanged = (pcReportedRelativeMouse != shape.relativeMouseMode)
+        pcReportedRelativeMouse = shape.relativeMouseMode
+        if (relChanged) {
+            updateVirtualCursorVisual()
+            updateGameModeTogglePill()
+            if (gameMouseMode == "AUTO") {
+                showFloatingFeedbackPill(
+                    if (pcReportedRelativeMouse) "检测到 3D 游戏战场 · 自动切换视野模式" else "检测到游戏界面/仓库 · 自动恢复光标模式",
+                    holdMs = 1500L
+                )
+            }
+            if (drawerVisible) syncDrawerState()
+        }
+
         if (!shape.visible || shape.pngBytes.isEmpty()) {
+            latestCursorSeq++
             virtualCursorView.updatePcCursorBitmap(null, 0, 0, visible = false)
             return
         }
-        try {
-            val bmp = BitmapFactory.decodeByteArray(shape.pngBytes, 0, shape.pngBytes.size)
-            if (bmp != null) {
-                virtualCursorView.updatePcCursorBitmap(bmp, shape.hotspotX, shape.hotspotY, visible = true)
-            }
-        } catch (_: Exception) {}
+        val seq = ++latestCursorSeq
+        val key = (shape.pngBytes.size.toLong() shl 32) or (shape.pngBytes.contentHashCode().toLong() and 0xFFFFFFFFL)
+        val cached = synchronized(cursorBitmapCache) { cursorBitmapCache[key]?.takeIf { !it.isRecycled } }
+        if (cached != null) {
+            virtualCursorView.updatePcCursorBitmap(cached, shape.hotspotX, shape.hotspotY, visible = true)
+            return
+        }
+        val pngBytes = shape.pngBytes
+        val hotX = shape.hotspotX
+        val hotY = shape.hotspotY
+        cursorDecodeExecutor.execute {
+            try {
+                val bmp = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size) ?: return@execute
+                synchronized(cursorBitmapCache) { cursorBitmapCache[key] = bmp }
+                if (latestCursorSeq == seq && !isFinishing && !isDestroyed) {
+                    mainHandler.post {
+                        if (latestCursorSeq == seq && !isFinishing && !isDestroyed && !bmp.isRecycled) {
+                            virtualCursorView.updatePcCursorBitmap(bmp, hotX, hotY, visible = true)
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
     }
 
     override fun onWallpaperThumbReceived(jpegBytes: ByteArray) {
@@ -3663,7 +4773,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
     }
 
     override fun onHostNotice(message: String) {
-        showHostNotice("⚠️ $message", 7500L)
+        showHostNotice(message, 7500L)
     }
 
     private fun showHostNotice(text: String, durationMs: Long) {
@@ -3721,10 +4831,12 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
                 appendLine("${stats.width}x${stats.height}")
                 append(stats.networkLabel)
                 if (color444Enabled) append(" · 4:4:4")
-                if (privacyScreenEnabled) append("\n🛡️ 隐私防窥")
-                if (muteHostAudio) append("\n🔇 被控静音")
-                if (virtualGamepadEnabled) append("\n🕹️ 虚拟手柄")
-                if (pointerLockEnabled) append("\n🎯 视角锁定")
+                if (streamPriority == "fps") append("\n[帧率优先≥${fpsPriorityFloor}fps]")
+                if (isEffectiveGameRelativeLookActive()) append("\n[3D 视野]")
+                if (touchKeymapEnabled) append("\n[按键映射]")
+                if (privacyScreenEnabled) append("\n[隐私防窥]")
+                if (muteHostAudio) append("\n[被控静音]")
+                if (virtualGamepadEnabled) append("\n[虚拟手柄]")
             }
         }
         operationDrawer.updateSessionBanner(currentStatus, hostName, stats)
@@ -3835,6 +4947,7 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
     }
 
     override fun onDestroy() {
+        StreamPerfLogger.endSession("activity_destroy")
         KeyboardInterceptBridge.unregisterActiveSession(accessibilityKeyHandler)
         persistCurrentHostProfile()
         releaseWifiLowLatencyLock()
@@ -3848,12 +4961,15 @@ class RemoteDesktopActivity : ComponentActivity(), SessionListener, SurfaceHolde
         autoHideRailRunnable?.let { mainHandler.removeCallbacks(it) }
         try { clipboardManager?.removePrimaryClipChangedListener(clipboardListener) } catch (_: Exception) {}
         if (::virtualGamepadView.isInitialized) virtualGamepadView.releaseAll()
+        if (::touchKeymapOverlay.isInitialized) touchKeymapOverlay.releaseAll()
         gamepadController.releaseAll()
         fileTransferManager.shutdown()
         try { fileTransferDialog?.dismiss() } catch (_: Exception) {}
         session?.disconnect()
         videoDecoder.stop()
         audioPlayer.stop()
+        try { cursorDecodeExecutor.shutdownNow() } catch (_: Exception) {}
+        synchronized(cursorBitmapCache) { cursorBitmapCache.clear() }
         super.onDestroy()
     }
 }

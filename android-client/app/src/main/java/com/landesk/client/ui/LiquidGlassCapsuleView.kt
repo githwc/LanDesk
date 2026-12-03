@@ -94,7 +94,7 @@ class LiquidGlassCapsuleView(
         if (nowMs - lastToneSampleMs >= 220L) {
             lastToneSampleMs = nowMs
             computeRectInParent(tempRect)
-            val patch = GlassworkToneAdapter.sampleBackdropPatch(snapshot.bitmap, tempRect, snapshot.videoRectInRoot)
+            val patch = GlassworkToneAdapter.sampleBackdropPatch(snapshot.toneBitmap, tempRect, snapshot.videoRectInRoot)
             val target = GlassworkToneAdapter.computeOpticalState(patch, lastLightInkChoice, forceLightGlass)
             lastLightInkChoice = target.isDarkGlass
             // Smooth exponential blend of tintAlpha/luminance so light/dark transitions glide like glass.css 620ms ease!

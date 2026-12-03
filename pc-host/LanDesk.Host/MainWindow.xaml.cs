@@ -13,8 +13,8 @@ using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using LanDesk.Core.Capture;
+using LanDesk.Core.Client;
 using LanDesk.Core.Network;
-using LanDesk.Core.Protocol;
 using LanDesk.Core.SystemUtils;
 using Brush = System.Windows.Media.Brush;
 using Color = System.Windows.Media.Color;
@@ -29,8 +29,13 @@ public partial class MainWindow : Window
     private readonly LanDiscoveryResponder? _discovery;
     private readonly RemoteHostServer? _server;
     private readonly RelayAgentClient? _relayAgent;
+    private readonly PcPeerDiscoveryService _peerDiscovery;
     private readonly DispatcherTimer? _ipcPollTimer;
     private readonly DispatcherTimer _toastHideTimer;
+
+    private RemotePeerInfo? _selectedRemotePeer;
+    private string? _selectedRemotePeerKey;
+    private byte[]? _lastRenderedPeerWallpaper;
 
     private NotifyIcon? _trayIcon;
     private bool _isLoadingUi = true;
@@ -90,6 +95,10 @@ public partial class MainWindow : Window
         StateChanged += OnWindowStateChangedAdjustMargin;
         Loaded += (_, _) =>
         {
+            string curVer = OtaUpdateService.GetCurrentAppVersion();
+            TxtSideVersion.Text = $"LanDesk Host v{curVer}";
+            var verParts = curVer.Split('.');
+            TxtTopVerBadge.Text = verParts.Length >= 2 ? $"v{verParts[0]}.{verParts[1]}" : $"v{curVer}";
             LoadRealDesktopWallpaper();
             AnimateTabUnderline(TabGeneral, animate: false);
             AnimateEntrance(PageDeviceContent, PageDeviceSlide, 10.0);
@@ -97,10 +106,16 @@ public partial class MainWindow : Window
             {
                 ApplyAgentSnapshot(probe);
             }
+            _ = CheckOtaUpdateAsync(userInitiated: false);
         };
 
         SetupTrayIcon();
         LoadUiState();
+
+        // Start PC-to-PC peer discovery (same-LAN broadcast/multicast + Cloud Online directory)
+        _peerDiscovery = new PcPeerDiscoveryService(_settings);
+        _peerDiscovery.PeersUpdated += OnRemotePeersUpdated;
+        _peerDiscovery.Start();
 
         if (!_usingSystemAgent)
         {
@@ -303,16 +318,13 @@ public partial class MainWindow : Window
         ChkClipboard.IsChecked = _settings.AllowClipboardSync;
         ChkAudio.IsChecked = _settings.EnableAudio;
         ChkH264.IsChecked = _settings.PreferHardwareOrH264;
+        ChkAutoUnlock.IsChecked = _settings.AutoUnlockEnabled;
+        UpdateAutoUnlockUiStatus();
         CmbCloseAction.SelectedIndex = _settings.MinimizeToTrayOnClose ? 0 : 1;
 
         TxtFileRecvPath.Text = string.IsNullOrWhiteSpace(_settings.FileTransferDirectory)
             ? FileTransferEngine.DefaultReceiveFolder
             : _settings.FileTransferDirectory;
-
-        ChkRelayEnabled.IsChecked = _settings.Relay.Enabled && !string.IsNullOrWhiteSpace(_settings.Relay.ServerHost);
-        TxtRelayHost.Text = _settings.Relay.ServerHost ?? "";
-        TxtRelayPort.Text = (_settings.Relay.ServerPort > 0 ? _settings.Relay.ServerPort : ProtocolConstants.BuiltInRelayPort).ToString();
-        TxtRelayToken.Text = _settings.Relay.SecretKey ?? "";
 
         UpdatePrivilegeBadges();
         UpdatePinDisplay(animateReveal: false);
@@ -358,7 +370,7 @@ public partial class MainWindow : Window
             _server!.Start();
             _discovery!.Start();
             _relayAgent!.Restart();
-            AppendLog($"[{DateTime.Now:HH:mm:ss}] LanDesk v5.9.0 已启动 | 主机: {Environment.MachineName} | 权限: {(FirewallHelper.IsAdministrator() ? "管理员(全窗口)" : "标准")}");
+            AppendLog($"[{DateTime.Now:HH:mm:ss}] LanDesk v6.3.0 已启动 | 主机: {Environment.MachineName} | 权限: {(FirewallHelper.IsAdministrator() ? "管理员(全窗口)" : "标准")}");
         }
         catch (Exception ex)
         {
@@ -415,17 +427,22 @@ public partial class MainWindow : Window
 
     private void Nav_Checked(object sender, RoutedEventArgs e)
     {
-        if (PageDevice == null || PageSettings == null) return;
+        if (PageDevice == null || PageSettings == null || PageRemotePeer == null) return;
         bool showDevice = NavDevice.IsChecked == true;
+        bool showSettings = NavSettings.IsChecked == true;
+
         PageDevice.Visibility = showDevice ? Visibility.Visible : Visibility.Collapsed;
-        PageSettings.Visibility = showDevice ? Visibility.Collapsed : Visibility.Visible;
+        PageSettings.Visibility = showSettings ? Visibility.Visible : Visibility.Collapsed;
+        PageRemotePeer.Visibility = (!showDevice && !showSettings) ? Visibility.Visible : Visibility.Collapsed;
 
         if (showDevice)
         {
+            _selectedRemotePeerKey = null;
             AnimateEntrance(PageDeviceContent, PageDeviceSlide, 10.0);
         }
-        else
+        else if (showSettings)
         {
+            _selectedRemotePeerKey = null;
             SettingsScrollViewer?.ScrollToTop();
             var (activeTab, activePanel, tabIdx) = GetActiveSettingsTab();
             _currentSettingsTabIndex = tabIdx;
@@ -672,6 +689,7 @@ public partial class MainWindow : Window
 
         _toastHideTimer.Stop();
         _ipcPollTimer?.Stop();
+        _peerDiscovery?.Dispose();
         _relayAgent?.Dispose();
         _discovery?.Dispose();
         _server?.Dispose();
@@ -718,6 +736,7 @@ public partial class MainWindow : Window
                 });
             RefreshNetworkAndDisplays();
             LoadRealDesktopWallpaper();
+            _peerDiscovery?.TriggerImmediateRefresh();
             if (_usingSystemAgent)
             {
                 Task.Run(() => HostIpcClient.SendCommand("refresh_online"));
@@ -1079,10 +1098,10 @@ public partial class MainWindow : Window
         }
         else
         {
-            DeviceStatusPill.Background = (Brush)FindResource("UuGreenSoft");
-            DeviceStatusDot.Fill = (Brush)FindResource("UuGreen");
+            DeviceStatusPill.Background = new SolidColorBrush(Color.FromRgb(20, 24, 32));
+            DeviceStatusDot.Fill = new SolidColorBrush(Color.FromRgb(34, 197, 94));
             TxtDeviceStatusBadge.Text = "在线";
-            TxtDeviceStatusBadge.Foreground = new SolidColorBrush(Color.FromRgb(5, 150, 105));
+            TxtDeviceStatusBadge.Foreground = System.Windows.Media.Brushes.White;
 
             TopStatusPill.Background = (Brush)FindResource("UuGreenSoft");
             TopStatusDot.Fill = (Brush)FindResource("UuGreen");
@@ -1197,37 +1216,6 @@ public partial class MainWindow : Window
         ShowToast($"已复制本机设备识别码：{_settings.DeviceId}");
     }
 
-    private void BtnSaveRelayConfig_Click(object sender, RoutedEventArgs e)
-    {
-        string host = TxtRelayHost.Text.Trim();
-        int port = int.TryParse(TxtRelayPort.Text.Trim(), out int p) && p is > 0 and <= 65535
-            ? p
-            : ProtocolConstants.BuiltInRelayPort;
-        string key = TxtRelayToken.Text.Trim();
-        bool wantEnabled = (ChkRelayEnabled.IsChecked ?? false) && !string.IsNullOrWhiteSpace(host) && !string.IsNullOrWhiteSpace(key);
-
-        _settings.Relay.ServerHost = host;
-        _settings.Relay.ServerPort = port;
-        _settings.Relay.SecretKey = key;
-        _settings.Relay.Enabled = wantEnabled;
-        _settings.Relay.AllowRelayData = wantEnabled;
-        _settings.Save();
-        ChkRelayEnabled.IsChecked = wantEnabled;
-        NotifyAgentSettingsReload();
-        _relayAgent?.Restart();
-
-        if (wantEnabled)
-        {
-            AppendLog($"[{DateTime.Now:HH:mm:ss}] 已保存自定义公网信令服务器: {host}:{port}");
-            ShowToast($"已启用自定义公网服务 ({host}:{port})");
-        }
-        else
-        {
-            AppendLog($"[{DateTime.Now:HH:mm:ss}] 公网服务已留空/关闭，当前为纯局域网极速直连模式");
-            ShowToast("已保存为纯局域网极速直连模式");
-        }
-    }
-
     private void ChkNoPin_Changed(object sender, RoutedEventArgs e)
     {
         if (_isLoadingUi) return;
@@ -1305,6 +1293,73 @@ public partial class MainWindow : Window
         try { System.Windows.Clipboard.SetText(_settings.Pin); } catch { }
         AppendLog($"[{DateTime.Now:HH:mm:ss}] 已复制 6 位连接密码");
         ShowToast("已复制 6 位安全连接密码");
+    }
+
+    private void UpdateAutoUnlockUiStatus()
+    {
+        bool hasPwd = _settings.HasAutoUnlockPassword;
+        if (_settings.AutoUnlockEnabled && hasPwd)
+        {
+            TxtAutoUnlockStatus.Text = "✓ 已加密保存锁屏密码（DPAPI）· 手机远程连接锁屏电脑时将自动输入密码进桌面";
+            TxtAutoUnlockStatus.Foreground = new SolidColorBrush(Color.FromRgb(5, 150, 105));
+        }
+        else if (hasPwd)
+        {
+            TxtAutoUnlockStatus.Text = "已加密保存锁屏密码，打开上方开关即可启用自动解锁";
+            TxtAutoUnlockStatus.Foreground = new SolidColorBrush(Color.FromRgb(217, 119, 6));
+        }
+        else
+        {
+            TxtAutoUnlockStatus.Text = "未设置本机锁屏密码（可在此输入保存，或在手机端设置后自动同步）";
+            TxtAutoUnlockStatus.Foreground = (Brush)FindResource("TextMuted");
+        }
+    }
+
+    private void ChkAutoUnlock_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_isLoadingUi) return;
+        _settings.AutoUnlockEnabled = ChkAutoUnlock.IsChecked ?? false;
+        _settings.Save();
+        UpdateAutoUnlockUiStatus();
+        NotifyAgentSettingsReload();
+        AppendLog($"[{DateTime.Now:HH:mm:ss}] 开机/锁屏自动解锁已{(_settings.AutoUnlockEnabled ? "开启" : "关闭")}");
+        ShowToast(_settings.AutoUnlockEnabled ? "已开启锁屏自动解锁" : "已关闭锁屏自动解锁");
+    }
+
+    private void BtnSaveAutoUnlockPwd_Click(object sender, RoutedEventArgs e)
+    {
+        string pwd = PwdAutoUnlock.Password;
+        if (string.IsNullOrEmpty(pwd))
+        {
+            ShowToast("请先输入 Windows 锁屏 PIN 或登录密码");
+            return;
+        }
+        _settings.SetAutoUnlockPassword(pwd);
+        _settings.AutoUnlockEnabled = true;
+        _settings.Save();
+        PwdAutoUnlock.Clear();
+        _isLoadingUi = true;
+        ChkAutoUnlock.IsChecked = true;
+        _isLoadingUi = false;
+        UpdateAutoUnlockUiStatus();
+        NotifyAgentSettingsReload();
+        AppendLog($"[{DateTime.Now:HH:mm:ss}] 已通过 Windows DPAPI 加密保存开机/锁屏自动解锁密码");
+        ShowToast("已加密保存锁屏密码并开启自动解锁");
+    }
+
+    private void BtnClearAutoUnlockPwd_Click(object sender, RoutedEventArgs e)
+    {
+        _settings.SetAutoUnlockPassword(null);
+        _settings.AutoUnlockEnabled = false;
+        _settings.Save();
+        PwdAutoUnlock.Clear();
+        _isLoadingUi = true;
+        ChkAutoUnlock.IsChecked = false;
+        _isLoadingUi = false;
+        UpdateAutoUnlockUiStatus();
+        NotifyAgentSettingsReload();
+        AppendLog($"[{DateTime.Now:HH:mm:ss}] 已清除已保存的锁屏自动解锁密码");
+        ShowToast("已清除保存的锁屏密码");
     }
 
     private void BtnRefreshPin_Click(object sender, RoutedEventArgs e)
@@ -1388,5 +1443,305 @@ public partial class MainWindow : Window
             Process.Start(new ProcessStartInfo(dir) { UseShellExecute = true });
         }
         catch { }
+    }
+
+    // ==================== PC-TO-PC MUTUAL REMOTE CONTROL ====================
+
+    private void OnRemotePeersUpdated(IReadOnlyList<RemotePeerInfo> peers)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (SideRemotePeersPanel == null) return;
+            SideRemotePeersPanel.Children.Clear();
+
+            RemotePeerInfo? refreshedSelected = null;
+
+            foreach (var peer in peers)
+            {
+                bool isSelected = !string.IsNullOrEmpty(_selectedRemotePeerKey) &&
+                                  string.Equals(peer.UniqueKey, _selectedRemotePeerKey, StringComparison.OrdinalIgnoreCase);
+                if (isSelected) refreshedSelected = peer;
+
+                var rb = new System.Windows.Controls.RadioButton
+                {
+                    GroupName = "SideNav",
+                    Style = (Style)FindResource("UuSidebarNav"),
+                    IsChecked = isSelected,
+                    Tag = peer,
+                    ToolTip = $"{peer.HostName} ({peer.RouteBadge} · {peer.PrimaryDisplayAddress})"
+                };
+
+                var left = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+                // Exact UU Remote sidebar row: Green status dot -> Blue Windows 4-pane square -> HostName (+ short IP)
+                left.Children.Add(new Ellipse
+                {
+                    Width = 6.5,
+                    Height = 6.5,
+                    Fill = (Brush)FindResource("UuGreen"),
+                    Margin = new Thickness(0, 0, 7, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+
+                var iconBox = new Border
+                {
+                    Width = 20,
+                    Height = 20,
+                    CornerRadius = new CornerRadius(5),
+                    Background = new SolidColorBrush(peer.IsLanVisible ? Color.FromRgb(37, 99, 235) : Color.FromRgb(14, 165, 233)),
+                    Margin = new Thickness(0, 0, 9, 0)
+                };
+                var winGrid = new System.Windows.Controls.Primitives.UniformGrid { Rows = 2, Columns = 2, Margin = new Thickness(4) };
+                for (int q = 0; q < 4; q++)
+                {
+                    winGrid.Children.Add(new Border
+                    {
+                        Background = System.Windows.Media.Brushes.White,
+                        CornerRadius = new CornerRadius(0.6),
+                        Margin = new Thickness(0.6)
+                    });
+                }
+                iconBox.Child = winGrid;
+                left.Children.Add(iconBox);
+
+                string shortAddr = peer.LanEndpoints.FirstOrDefault()?.Split(':')[0] ?? peer.DeviceId;
+                var nameCol = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                nameCol.Children.Add(new TextBlock
+                {
+                    Text = peer.HostName,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    MaxWidth = 132,
+                    FontSize = 13
+                });
+                nameCol.Children.Add(new TextBlock
+                {
+                    Text = $"{(peer.IsLanVisible ? "局域网" : "P2P")} · {shortAddr}",
+                    FontSize = 10,
+                    Foreground = (Brush)FindResource("TextMuted"),
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    MaxWidth = 132
+                });
+                left.Children.Add(nameCol);
+
+                rb.Content = left;
+                rb.Checked += (_, _) => SelectRemotePeer(peer, animate: true);
+                SideRemotePeersPanel.Children.Add(rb);
+            }
+
+            if (refreshedSelected != null && PageRemotePeer.Visibility == Visibility.Visible)
+            {
+                BindRemotePeerDetails(refreshedSelected);
+            }
+        });
+    }
+
+    private void SelectRemotePeer(RemotePeerInfo peer, bool animate)
+    {
+        _selectedRemotePeer = peer;
+        _selectedRemotePeerKey = peer.UniqueKey;
+        _lastRenderedPeerWallpaper = null;
+
+        PageDevice.Visibility = Visibility.Collapsed;
+        PageSettings.Visibility = Visibility.Collapsed;
+        PageRemotePeer.Visibility = Visibility.Visible;
+
+        BindRemotePeerDetails(peer);
+        if (animate)
+        {
+            AnimateEntrance(PageRemotePeerContent, PageRemotePeerSlide, 10.0);
+        }
+    }
+
+    private void BindRemotePeerDetails(RemotePeerInfo peer)
+    {
+        _selectedRemotePeer = peer;
+        TxtRemotePeerTitle.Text = peer.HostName;
+        TxtRemotePeerRoute.Text = peer.RouteBadge;
+        string displayIp = peer.LanEndpoints.FirstOrDefault()?.Split(':')[0] ?? peer.PrimaryDisplayAddress;
+        TxtRemotePeerAddr.Text = $"（{displayIp}）";
+        TxtRemotePeerSpecs.Text = $"{peer.ResolutionLabel} · {Math.Max(1, peer.MonitorCount)} 显示器 · {(peer.RequiresPin ? "需 6 位密码" : "免密直连")}";
+        RemotePeerPinCard.Visibility = peer.RequiresPin ? Visibility.Visible : Visibility.Collapsed;
+
+        if (peer.WallpaperJpeg != null && peer.WallpaperJpeg.Length > 200 && !ReferenceEquals(peer.WallpaperJpeg, _lastRenderedPeerWallpaper))
+        {
+            _lastRenderedPeerWallpaper = peer.WallpaperJpeg;
+            var jpg = peer.WallpaperJpeg;
+            Task.Run(() =>
+            {
+                try
+                {
+                    using var ms = new MemoryStream(jpg);
+                    var bmp = new BitmapImage();
+                    bmp.BeginInit();
+                    bmp.CacheOption = BitmapCacheOption.OnLoad;
+                    bmp.StreamSource = ms;
+                    bmp.EndInit();
+                    bmp.Freeze();
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        if (ReferenceEquals(_lastRenderedPeerWallpaper, jpg))
+                        {
+                            ImgRemotePeerWallpaper.Source = bmp;
+                        }
+                    });
+                }
+                catch { }
+            });
+        }
+        else if (peer.WallpaperJpeg == null)
+        {
+            ImgRemotePeerWallpaper.Source = null;
+        }
+    }
+
+    private PcClientConnectOptions BuildPeerConnectOptions(string? pinOverride = null, bool forceRelayOnly = false)
+    {
+        int maxW = GetComboIntTag(CmbPeerRes, 3840);
+        int fps = GetComboIntTag(CmbPeerFps, 120);
+        int br = GetComboIntTag(CmbPeerBitrate, 100_000);
+        string codec = (CmbPeerCodec.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "hevc";
+        bool fpsPrio = ChkPeerFpsPriority.IsChecked == true;
+        bool audio = ChkPeerAudio.IsChecked != false;
+        string? pin = pinOverride ?? (string.IsNullOrWhiteSpace(PwdRemotePeerPin.Password) ? null : PwdRemotePeerPin.Password.Trim());
+
+        return new PcClientConnectOptions(
+            PreferredCodec: codec,
+            MaxWidth: maxW,
+            TargetFps: fps,
+            BitrateKbps: br,
+            AudioEnabled: audio,
+            StreamPriority: fpsPrio ? "fps" : "quality",
+            FpsPriorityFloor: 60,
+            ForceRelayOnly: forceRelayOnly,
+            InitialPin: pin);
+    }
+
+    private static int GetComboIntTag(System.Windows.Controls.ComboBox cmb, int fallback)
+    {
+        if (cmb.SelectedItem is ComboBoxItem item && int.TryParse(item.Tag?.ToString(), out int v))
+            return v;
+        return fallback;
+    }
+
+    private void BtnStartRemoteControl_Click(object sender, RoutedEventArgs e)
+    {
+        if (_selectedRemotePeer == null) return;
+        var opts = BuildPeerConnectOptions();
+        LaunchRemoteViewer(_selectedRemotePeer, opts);
+    }
+
+    private void BtnStartRemoteControlRelay_Click(object sender, RoutedEventArgs e)
+    {
+        if (_selectedRemotePeer == null) return;
+        var opts = BuildPeerConnectOptions(forceRelayOnly: true);
+        LaunchRemoteViewer(_selectedRemotePeer, opts);
+    }
+
+    private void BtnOpenPcDiagLog_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string path = PcClientDiagLogger.LogFilePath;
+            if (!File.Exists(path)) PcClientDiagLogger.Info("Diag", "Opened PC client diagnostic log from MainWindow.");
+            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"无法打开诊断日志：{ex.Message}");
+        }
+    }
+
+    private void BtnManualConnectPeer_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new ManualConnectDialog { Owner = this };
+        if (dlg.ShowDialog() == true && dlg.ResolvedPeer != null)
+        {
+            var opts = BuildPeerConnectOptions(dlg.EnteredPin, dlg.ForceRelayOnly);
+            LaunchRemoteViewer(dlg.ResolvedPeer, opts);
+        }
+    }
+
+    private void LaunchRemoteViewer(RemotePeerInfo peer, PcClientConnectOptions options)
+    {
+        try
+        {
+            var viewer = new RemoteViewerWindow(peer, _settings, options);
+            viewer.Show();
+            ShowToast($"正在连接 {peer.HostName}...");
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"打开远程控制窗口失败：{ex.Message}");
+        }
+    }
+
+    // ==================== SELF-HOSTED OTA AUTO-UPDATE ====================
+
+    private bool _otaCheckInFlight;
+
+    private void BtnCheckUpdate_Click(object sender, RoutedEventArgs e)
+    {
+        _ = CheckOtaUpdateAsync(userInitiated: true);
+    }
+
+    private async Task CheckOtaUpdateAsync(bool userInitiated)
+    {
+        if (_otaCheckInFlight) return;
+        _otaCheckInFlight = true;
+        try
+        {
+            if (!userInitiated)
+            {
+                await Task.Delay(2500);
+            }
+            else
+            {
+                Dispatcher.Invoke(() => BtnCheckUpdate.Content = "检查中...");
+            }
+
+            string curVer = OtaUpdateService.GetCurrentAppVersion();
+            var res = await OtaUpdateService.CheckForUpdateAsync(curVer);
+
+            await Dispatcher.InvokeAsync(() =>
+            {
+                BtnCheckUpdate.Content = res.HasUpdate ? "有新版本" : "检查更新";
+
+                if (res.HasUpdate && res.Manifest != null)
+                {
+                    if (!IsVisible)
+                    {
+                        Show();
+                        WindowState = WindowState.Normal;
+                        Activate();
+                    }
+                    var dlg = new UpdateDialog(curVer, res.Manifest) { Owner = this };
+                    if (dlg.ShowDialog() == true && dlg.UpdateLaunched)
+                    {
+                        ExitCompletely();
+                    }
+                }
+                else if (userInitiated)
+                {
+                    if (!string.IsNullOrWhiteSpace(res.ErrorMessage))
+                        ShowToast($"检查更新失败：{res.ErrorMessage}");
+                    else
+                        ShowToast($"当前已是最新版本 (v{curVer})");
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            if (userInitiated)
+                ShowToast($"检查更新失败：{ex.Message}");
+        }
+        finally
+        {
+            _otaCheckInFlight = false;
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                if (BtnCheckUpdate.Content?.ToString() == "检查中...")
+                    BtnCheckUpdate.Content = "检查更新";
+            });
+        }
     }
 }

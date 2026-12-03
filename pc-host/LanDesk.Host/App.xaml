@@ -811,6 +811,9 @@
             </Setter>
         </Style>
 
+        <!-- Apply UuComboBox automatically to every ComboBox in the app (single clean key, zero duplicates!) -->
+        <Style TargetType="ComboBox" BasedOn="{StaticResource UuComboBox}"/>
+
         <!-- Modern Slim Flat Rounded ScrollBar (Zero Classic Arrows, Windows 11 / macOS Style!) -->
         <Style x:Key="FlatScrollBarThumb" TargetType="Thumb">
             <Setter Property="OverridesDefaultStyle" Value="True"/>

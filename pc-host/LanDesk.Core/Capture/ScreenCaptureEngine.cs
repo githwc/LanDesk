@@ -94,12 +94,17 @@ public sealed class ScreenCaptureEngine : IDisposable
     private int _dxgiHeight;
     private int _dxgiDisplayId = -1;
     private bool _hasValidDesktopGpuFrame;
+    private ID3D11Texture2D? _lastShaderNv12Tex;
+    private int _lastShaderNv12W, _lastShaderNv12H;
+    private bool _lastShaderNv12HideCursor;
     private DateTime _nextDxgiRetryUtc = DateTime.MinValue;
     private int _dxgiFailureCount;
     private long _lastDesktopCheckTickMs;
     private bool _onSecureDesktop;
 
     public event Action<List<DisplayInfoDto>, int>? DisplaysChanged;
+    public uint ActiveGpuVendorId { get; private set; }
+    public string ActiveGpuName { get; private set; } = string.Empty;
 
     // Cursor change tracking + hotspot cache (avoids allocating GDI HBITMAPs 120x/sec!)
     private int _lastCursorX = int.MinValue;
@@ -123,6 +128,7 @@ public sealed class ScreenCaptureEngine : IDisposable
     public bool PreferDxgi { get; set; } = true;
     public volatile bool HideCursorInVideo;
     public volatile bool LastFrameHadDesktopOrCursorChange;
+    public volatile bool LastFrameWasCachedReuse;
     public string ActiveCaptureBackend { get; private set; } = "Initializing";
     public string LastVpError { get; private set; } = "";
     public ID3D11Device? SharedD3DDevice => _d3dDevice;
@@ -427,15 +433,34 @@ public sealed class ScreenCaptureEngine : IDisposable
                 return null;
 
             LastFrameHadDesktopOrCursorChange = desktopUpdated || cursorChanged;
+            LastFrameWasCachedReuse = false;
 
             var (outW, outH) = ComputeOutputSize(_dxgiWidth, _dxgiHeight, maxWidth);
 
             // 1. ULTRA-FAST 3D-SHADER ZERO-COPY GPU NV12 + GPU CURSOR COMPOSITE PATH!
             //    - Runs on 3D shader cores (~0.12ms), ZERO VCN contention with AMD AMF encoder!
             //    - Replaces IDXGISurface1.GetDC() (eliminates 20ms WDDM pipeline drain stall!)
-            //    - Replaces 4K CopyResource(_gdiCursorTex, _lastDesktopGpuTex)!
+            //    - ZERO-WASTE CACHE: when neither desktop pixels nor cursor changed, reuse the already-converted
+            //      NV12 texture directly (0.00ms GPU shader cost, ZERO _context.Flush() WDDM queue stalls!)
             if (preferGpuNv12 && _gpuNv12Converter?.IsReady == true)
             {
+                if (!desktopUpdated && !cursorChanged &&
+                    _lastShaderNv12Tex != null &&
+                    _lastShaderNv12W == outW &&
+                    _lastShaderNv12H == outH &&
+                    _lastShaderNv12HideCursor == hideCursor)
+                {
+                    LastFrameWasCachedReuse = true;
+                    return new CapturedFrame(
+                        bgraData: null,
+                        width: outW,
+                        height: outH,
+                        displayId: display.Id,
+                        fromDxgi: true,
+                        gpuNv12Texture: _lastShaderNv12Tex,
+                        d3dDevice: _d3dDevice);
+                }
+
                 bool drawCur = false;
                 int curDrawX = 0, curDrawY = 0, curW = 0, curH = 0;
                 if (!hideCursor && _gpuCursorCapturer.TryGetLiveCursorBgra(out var snap) && snap.Visible && snap.BgraPixels != null)
@@ -455,6 +480,10 @@ public sealed class ScreenCaptureEngine : IDisposable
                     drawCur, curDrawX, curDrawY, curW, curH);
                 if (shaderNv12 != null)
                 {
+                    _lastShaderNv12Tex = shaderNv12;
+                    _lastShaderNv12W = outW;
+                    _lastShaderNv12H = outH;
+                    _lastShaderNv12HideCursor = hideCursor;
                     return new CapturedFrame(
                         bgraData: null,
                         width: outW,
@@ -854,6 +883,14 @@ public sealed class ScreenCaptureEngine : IDisposable
                                 attachedCounter++;
                                 if (!exactMatch && !fallbackMatch) continue;
 
+                                try
+                                {
+                                    var adDesc = adapter.Description1;
+                                    ActiveGpuVendorId = adDesc.VendorId;
+                                    ActiveGpuName = adDesc.Description?.Trim() ?? string.Empty;
+                                }
+                                catch { }
+
                                 var levels = new[] { FeatureLevel.Level_11_1, FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 };
                                 var hr = D3D11.D3D11CreateDevice(
                                     adapter,
@@ -1150,6 +1187,9 @@ public sealed class ScreenCaptureEngine : IDisposable
 
     private void ReleaseDxgi()
     {
+        _lastShaderNv12Tex = null;
+        _lastShaderNv12W = 0;
+        _lastShaderNv12H = 0;
         try { _gpuNv12Converter?.Dispose(); } catch { }
         _gpuNv12Converter = null;
         ReleaseVideoProcessorNv12();

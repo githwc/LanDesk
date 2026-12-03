@@ -67,7 +67,7 @@
                            Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center" Margin="9,0,0,0"/>
                 <Border Background="{StaticResource UuBlueSoft}" BorderBrush="#DBEAFE" BorderThickness="1"
                         CornerRadius="6" Padding="6,1" Margin="8,0,0,0" VerticalAlignment="Center">
-                    <TextBlock Text="v5.9" FontSize="10.5" FontWeight="Bold" Foreground="{StaticResource UuBlue}"/>
+                    <TextBlock x:Name="TxtTopVerBadge" Text="v6.3" FontSize="10.5" FontWeight="Bold" Foreground="{StaticResource UuBlue}"/>
                 </Border>
             </StackPanel>
 
@@ -177,27 +177,54 @@
                         </Button>
 
                         <StackPanel x:Name="SideDevicesList">
-                            <!-- Current PC Device Row (Active Blue Left Pill) -->
+                            <!-- Current PC Device Row (Exact UU Remote: Green Dot -> Blue Windows Icon -> Name) -->
                             <RadioButton x:Name="NavDevice" GroupName="SideNav" Style="{StaticResource UuSidebarNav}"
                                          IsChecked="True" Checked="Nav_Checked">
-                                <Grid>
-                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <!-- Crisp Windows 4-Pane Rounded Square Icon -->
-                                        <Border Width="20" Height="20" CornerRadius="5" Background="{StaticResource UuBlue}" Margin="0,0,10,0">
-                                            <UniformGrid Rows="2" Columns="2" Margin="4">
-                                                <Border Background="White" CornerRadius="0.6" Margin="0.6"/>
-                                                <Border Background="White" CornerRadius="0.6" Margin="0.6"/>
-                                                <Border Background="White" CornerRadius="0.6" Margin="0.6"/>
-                                                <Border Background="White" CornerRadius="0.6" Margin="0.6"/>
-                                            </UniformGrid>
-                                        </Border>
-                                        <TextBlock x:Name="TxtSidePcName" Text="LanDesk-PC" TextTrimming="CharacterEllipsis"
-                                                   MaxWidth="130" VerticalAlignment="Center"/>
-                                    </StackPanel>
-                                    <Ellipse x:Name="SideOnlineDot" Width="7.5" Height="7.5" Fill="{StaticResource UuGreen}"
-                                             HorizontalAlignment="Right" VerticalAlignment="Center"/>
-                                </Grid>
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Ellipse x:Name="SideOnlineDot" Width="6.5" Height="6.5" Fill="{StaticResource UuGreen}"
+                                             Margin="0,0,7,0" VerticalAlignment="Center"/>
+                                    <Border Width="20" Height="20" CornerRadius="5" Background="{StaticResource UuBlue}" Margin="0,0,9,0">
+                                        <UniformGrid Rows="2" Columns="2" Margin="4">
+                                            <Border Background="White" CornerRadius="0.6" Margin="0.6"/>
+                                            <Border Background="White" CornerRadius="0.6" Margin="0.6"/>
+                                            <Border Background="White" CornerRadius="0.6" Margin="0.6"/>
+                                            <Border Background="White" CornerRadius="0.6" Margin="0.6"/>
+                                        </UniformGrid>
+                                    </Border>
+                                    <TextBlock x:Name="TxtSidePcName" Text="WORKSTATION-PC" TextTrimming="CharacterEllipsis"
+                                               MaxWidth="104" VerticalAlignment="Center"/>
+                                    <TextBlock Text=" (本机)" FontSize="11" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
+                                </StackPanel>
                             </RadioButton>
+
+                            <!-- Auto-discovered remote Windows PCs (same-LAN + Cloud P2P) -->
+                            <StackPanel x:Name="SideRemotePeersPanel"/>
+
+                            <!-- Clean Flat UU-Style "+ 连接其他电脑" Row -->
+                            <Button x:Name="BtnManualConnectPeer" Background="Transparent" BorderThickness="0"
+                                    Cursor="Hand" Margin="10,4,10,4" HorizontalContentAlignment="Left"
+                                    ToolTip="输入另一台电脑的局域网 IP 或 9 位设备识别码，一键远程控制"
+                                    Click="BtnManualConnectPeer_Click">
+                                <Button.Template>
+                                    <ControlTemplate TargetType="Button">
+                                        <Border x:Name="Bd" Background="Transparent" CornerRadius="9" Padding="12,9">
+                                            <ContentPresenter/>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="Bd" Property="Background" Value="#EBF0F7"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Button.Template>
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Border Width="20" Height="20" CornerRadius="5" Background="{StaticResource UuBlueSoft}" Margin="13,0,9,0">
+                                        <Path Data="M5,1 V9 M1,5 H9" Stroke="{StaticResource UuBlue}" StrokeThickness="1.7"
+                                              StrokeStartLineCap="Round" StrokeEndLineCap="Round" Width="10" Height="10" Stretch="Uniform"/>
+                                    </Border>
+                                    <TextBlock Text="连接其他电脑" FontSize="13" FontWeight="Medium" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
                         </StackPanel>
                     </StackPanel>
                 </ScrollViewer>
@@ -219,10 +246,30 @@
                             <StackPanel>
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Ellipse x:Name="SideFootDot" Width="6" Height="6" Fill="{StaticResource UuGreen}" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                                    <TextBlock x:Name="SideFootStatusTxt" Text="局域网极速直连就绪" FontSize="11" FontWeight="SemiBold"
+                                    <TextBlock x:Name="SideFootStatusTxt" Text="IPv6 + P2P 满速就绪" FontSize="11" FontWeight="SemiBold"
                                                Foreground="{StaticResource TextSecondary}" TextTrimming="CharacterEllipsis"/>
                                 </StackPanel>
-                                <TextBlock Text="LanDesk Host v5.9.0" FontSize="10.5" Foreground="{StaticResource TextMuted}" Margin="12,2,0,0"/>
+                                <Grid Margin="12,3,0,0">
+                                    <TextBlock x:Name="TxtSideVersion" Text="LanDesk Host v6.3.0" FontSize="10.5"
+                                               Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
+                                    <Button x:Name="BtnCheckUpdate" Content="检查更新" HorizontalAlignment="Right"
+                                            Background="Transparent" BorderThickness="0" Padding="4,1"
+                                            FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource UuBlue}"
+                                            Cursor="Hand" Click="BtnCheckUpdate_Click">
+                                        <Button.Template>
+                                            <ControlTemplate TargetType="Button">
+                                                <Border x:Name="Ub" Background="Transparent" CornerRadius="4" Padding="{TemplateBinding Padding}">
+                                                    <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                                                </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="Ub" Property="Background" Value="#DCEAFE"/>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Button.Template>
+                                    </Button>
+                                </Grid>
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -241,20 +288,21 @@
                                 <TranslateTransform x:Name="PageDeviceSlide" Y="0"/>
                             </StackPanel.RenderTransform>
 
-                            <!-- Header Row: [在线] LanDesk-PC   [LAN IP] [IPv6+P2P]   [断开] -->
+                            <!-- Header Row: [在线] WORKSTATION-PC   [LAN IP] [IPv6+P2P]   [断开] -->
                             <Grid Margin="0,0,0,18">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                    <Border x:Name="DeviceStatusPill" Background="{StaticResource UuGreenSoft}"
-                                            CornerRadius="11" Padding="10,4" VerticalAlignment="Center" Margin="0,0,10,0">
+                                    <!-- Exact UU Remote Dark Online Pill -->
+                                    <Border x:Name="DeviceStatusPill" Background="#141820"
+                                            CornerRadius="12" Padding="10,4.5" VerticalAlignment="Center" Margin="0,0,12,0">
                                         <StackPanel Orientation="Horizontal">
-                                            <Ellipse x:Name="DeviceStatusDot" Width="6.5" Height="6.5" Fill="{StaticResource UuGreen}"
-                                                     VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                            <Ellipse x:Name="DeviceStatusDot" Width="6.5" Height="6.5" Fill="#22C55E"
+                                                     VerticalAlignment="Center" Margin="0,0,6,0"/>
                                             <TextBlock x:Name="TxtDeviceStatusBadge" Text="在线" FontSize="12" FontWeight="SemiBold"
-                                                       Foreground="#059669"/>
+                                                       Foreground="White"/>
                                         </StackPanel>
                                     </Border>
 
-                                    <TextBlock x:Name="TxtDeviceTitle" Text="LanDesk-PC" FontSize="22" FontWeight="Bold"
+                                    <TextBlock x:Name="TxtDeviceTitle" Text="WORKSTATION-PC" FontSize="22" FontWeight="Bold"
                                                Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center"/>
 
                                     <!-- Clickable LAN Direct Pill -->
@@ -341,7 +389,7 @@
                                                         HorizontalAlignment="Left" VerticalAlignment="Top" Margin="16,14,0,0">
                                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                         <Ellipse Width="6" Height="6" Fill="#34D399" Margin="0,0,7,0" VerticalAlignment="Center"/>
-                                                        <TextBlock x:Name="TxtHeroGpuBadge" Text="GPU 硬件零拷贝 · AMF / NVENC / QSV"
+                                                        <TextBlock x:Name="TxtHeroGpuBadge" Text="AMD Radeon RX 7900 XTX · Native AMF 零拷贝"
                                                                    FontSize="11.5" FontWeight="SemiBold" Foreground="#F1F5F9"/>
                                                     </StackPanel>
                                                 </Border>
@@ -558,6 +606,288 @@
 
                             <!-- Hardware Capabilities Badges (Clean Dot-Coded Pills) -->
                             <WrapPanel x:Name="HomeBadgesPanel" Margin="2,4,0,0"/>
+                        </StackPanel>
+                    </ScrollViewer>
+
+                    <!-- ==================== PAGE 1.5: EXACT UU REMOTE PEER PC WORKSPACE (Screenshot 1!) ==================== -->
+                    <ScrollViewer x:Name="PageRemotePeer" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Padding="32,24,32,28">
+                        <StackPanel x:Name="PageRemotePeerContent">
+                            <StackPanel.RenderTransform>
+                                <TranslateTransform x:Name="PageRemotePeerSlide" Y="0"/>
+                            </StackPanel.RenderTransform>
+
+                            <!-- Header Row: Exact UU Remote Black [● 在线] Pill + Bold Name + Address + Route -->
+                            <Grid Margin="0,0,0,18">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Border Background="#141820" CornerRadius="12" Padding="10,4.5"
+                                            VerticalAlignment="Center" Margin="0,0,12,0">
+                                        <StackPanel Orientation="Horizontal">
+                                            <Ellipse Width="6.5" Height="6.5" Fill="#22C55E" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                            <TextBlock Text="在线" FontSize="12" FontWeight="SemiBold" Foreground="White"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <TextBlock x:Name="TxtRemotePeerTitle" Text="WORKSTATION-PC" FontSize="23" FontWeight="Bold"
+                                               Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center"/>
+
+                                    <TextBlock x:Name="TxtRemotePeerAddr" Text="（192.168.1.108）" FontSize="17" FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="4,1,0,0"/>
+
+                                    <Border Background="{StaticResource UuBlueSoft}" BorderBrush="#DBEAFE" BorderThickness="1"
+                                            CornerRadius="7" Padding="8,3" Margin="10,0,0,0" VerticalAlignment="Center">
+                                        <TextBlock x:Name="TxtRemotePeerRoute" Text="局域网极速直连" FontSize="11.5"
+                                                   FontWeight="SemiBold" Foreground="{StaticResource UuBlue}"/>
+                                    </Border>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- EXACT UU REMOTE HERO WALLPAPER CARD WITH CLICKABLE "进入桌面 →" + ATTACHED 4-ACTION STRIP -->
+                            <Grid Margin="0,0,0,22">
+                                <Border Background="White" CornerRadius="14" IsHitTestVisible="False">
+                                    <Border.Effect>
+                                        <DropShadowEffect Color="#1A1E293B" BlurRadius="22" ShadowDepth="5" Opacity="0.11"/>
+                                    </Border.Effect>
+                                </Border>
+
+                                <Border Background="White" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1"
+                                        CornerRadius="14" SnapsToDevicePixels="True">
+                                    <StackPanel>
+                                        <!-- Clickable Full Wallpaper Preview Area -> Instant "进入桌面 →" -->
+                                        <Button Cursor="Hand" BorderThickness="0" Background="Transparent" Padding="0"
+                                                HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
+                                                Click="BtnStartRemoteControl_Click">
+                                            <Button.Template>
+                                                <ControlTemplate TargetType="Button">
+                                                    <ContentPresenter/>
+                                                </ControlTemplate>
+                                            </Button.Template>
+                                            <Border Height="264" CornerRadius="13,13,0,0" ClipToBounds="True">
+                                                <Grid>
+                                                    <Border>
+                                                        <Border.Background>
+                                                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                                                <GradientStop Color="#2563EB" Offset="0"/>
+                                                                <GradientStop Color="#0EA5E9" Offset="0.55"/>
+                                                                <GradientStop Color="#1E3A8A" Offset="1"/>
+                                                            </LinearGradientBrush>
+                                                        </Border.Background>
+                                                    </Border>
+
+                                                    <Image x:Name="ImgRemotePeerWallpaper" Stretch="UniformToFill"
+                                                           RenderOptions.BitmapScalingMode="Fant"/>
+
+                                                    <!-- Subtle Center-Bottom Vignette so "进入桌面 →" pops cleanly on any wallpaper -->
+                                                    <Border VerticalAlignment="Bottom" Height="110">
+                                                        <Border.Background>
+                                                            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                                                <GradientStop Color="#000B1220" Offset="0"/>
+                                                                <GradientStop Color="#800B1220" Offset="0.65"/>
+                                                                <GradientStop Color="#B80B1220" Offset="1"/>
+                                                            </LinearGradientBrush>
+                                                        </Border.Background>
+                                                    </Border>
+
+                                                    <!-- Top-Left Subtle Specs Pill -->
+                                                    <Border Background="#7A0F172A" CornerRadius="8" Padding="9,4"
+                                                            HorizontalAlignment="Left" VerticalAlignment="Top" Margin="14,12,0,0">
+                                                        <TextBlock x:Name="TxtRemotePeerSpecs" Text="3840×2160 · 1 显示器 · 免密直连"
+                                                                   FontSize="11.5" Foreground="#F1F5F9"/>
+                                                    </Border>
+
+                                                    <!-- EXACT UU REMOTE CENTER-BOTTOM "进入桌面  →" CTA -->
+                                                    <Border Background="#520F172A" CornerRadius="22"
+                                                            Padding="24,9" HorizontalAlignment="Center" VerticalAlignment="Bottom"
+                                                            Margin="0,0,0,28">
+                                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                            <TextBlock Text="进入桌面" FontSize="17" FontWeight="SemiBold" Foreground="White"
+                                                                       VerticalAlignment="Center"/>
+                                                            <TextBlock Text="  →" FontSize="18" FontWeight="SemiBold" Foreground="White"
+                                                                       VerticalAlignment="Center"/>
+                                                        </StackPanel>
+                                                    </Border>
+                                                </Grid>
+                                            </Border>
+                                        </Button>
+
+                                        <!-- Attached Horizontal 4-Action Strip (Exact UU Remote Screenshot 1!) -->
+                                        <Border BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,1,0,0"
+                                                Background="White" CornerRadius="0,0,13,13" ClipToBounds="True">
+                                            <Grid Height="50">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="1"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="1"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="1"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+
+                                                <Button Grid.Column="0" Style="{StaticResource HeroStripBtn}" Click="BtnOpenRecvFolder_Click">
+                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <Path Data="M2,5.5 H14 V13.5 H2 Z M5,5.5 V3.5 H11 V5.5"
+                                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                              StrokeThickness="1.4" Width="15" Height="15" Stretch="Uniform" Margin="0,0,7,0"/>
+                                                        <TextBlock Text="文件传输" VerticalAlignment="Center"/>
+                                                    </StackPanel>
+                                                </Button>
+                                                <Border Grid.Column="1" Background="{StaticResource BorderSubtle}" Margin="0,14"/>
+
+                                                <Button Grid.Column="2" Style="{StaticResource HeroStripBtn}" Click="BtnStartRemoteControl_Click">
+                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <Path Data="M2,3.5 H14 V11.5 H2 Z M5.5,14 H10.5 M8,11.5 V14"
+                                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                              StrokeThickness="1.4" Width="15" Height="15" Stretch="Uniform" Margin="0,0,7,0"/>
+                                                        <TextBlock Text="立即远控" VerticalAlignment="Center"/>
+                                                    </StackPanel>
+                                                </Button>
+                                                <Border Grid.Column="3" Background="{StaticResource BorderSubtle}" Margin="0,14"/>
+
+                                                <Button Grid.Column="4" Style="{StaticResource HeroStripBtn}" Click="BtnStartRemoteControlRelay_Click">
+                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <Path Data="M8,1.5 A6.5,6.5 0 1 0 8,14.5 A6.5,6.5 0 1 0 8,1.5 Z M1.8,8 H14.2"
+                                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                              StrokeThickness="1.4" Width="15" Height="15" Stretch="Uniform" Margin="0,0,7,0"/>
+                                                        <TextBlock Text="安全中转进入" VerticalAlignment="Center"/>
+                                                    </StackPanel>
+                                                </Button>
+                                                <Border Grid.Column="5" Background="{StaticResource BorderSubtle}" Margin="0,14"/>
+
+                                                <Button Grid.Column="6" Style="{StaticResource HeroStripBtn}" Click="BtnOpenPcDiagLog_Click">
+                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <Path Data="M3,2.5 H13 V13.5 H3 Z M5.5,6 H10.5 M5.5,9 H9.5"
+                                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                              StrokeThickness="1.4" Width="14" Height="14" Stretch="Uniform" Margin="0,0,7,0"/>
+                                                        <TextBlock Text="远控诊断日志" VerticalAlignment="Center"/>
+                                                    </StackPanel>
+                                                </Button>
+                                            </Grid>
+                                        </Border>
+                                    </StackPanel>
+                                </Border>
+                            </Grid>
+
+                            <!-- Clean Minimalist Modern Flat Pre-Connect Presets Section -->
+                            <TextBlock Text="默认启动画面参数" FontSize="14" FontWeight="SemiBold"
+                                       Foreground="{StaticResource TextPrimary}" Margin="2,0,0,10"/>
+
+                            <Border Style="{StaticResource SettingCard}" Padding="18,16">
+                                <StackPanel>
+                                    <Grid Margin="0,0,0,14">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="12"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="12"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="12"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+
+                                        <StackPanel Grid.Column="0">
+                                            <TextBlock Text="目标分辨率" FontSize="11.5" FontWeight="Medium"
+                                                       Foreground="{StaticResource TextMuted}" Margin="2,0,0,6"/>
+                                            <ComboBox x:Name="CmbPeerRes" SelectedIndex="0">
+                                                <ComboBoxItem Content="原画 4K (3840)" Tag="3840"/>
+                                                <ComboBoxItem Content="2K 超清 (2560)" Tag="2560"/>
+                                                <ComboBoxItem Content="1080P 全高清" Tag="1920"/>
+                                                <ComboBoxItem Content="720P 流畅" Tag="1280"/>
+                                            </ComboBox>
+                                        </StackPanel>
+
+                                        <StackPanel Grid.Column="2">
+                                            <TextBlock Text="目标帧率" FontSize="11.5" FontWeight="Medium"
+                                                       Foreground="{StaticResource TextMuted}" Margin="2,0,0,6"/>
+                                            <ComboBox x:Name="CmbPeerFps" SelectedIndex="0">
+                                                <ComboBoxItem Content="120 FPS" Tag="120"/>
+                                                <ComboBoxItem Content="144 FPS" Tag="144"/>
+                                                <ComboBoxItem Content="90 FPS" Tag="90"/>
+                                                <ComboBoxItem Content="60 FPS" Tag="60"/>
+                                            </ComboBox>
+                                        </StackPanel>
+
+                                        <StackPanel Grid.Column="4">
+                                            <TextBlock Text="码率上限" FontSize="11.5" FontWeight="Medium"
+                                                       Foreground="{StaticResource TextMuted}" Margin="2,0,0,6"/>
+                                            <ComboBox x:Name="CmbPeerBitrate" SelectedIndex="1">
+                                                <ComboBoxItem Content="200M 极清" Tag="200000"/>
+                                                <ComboBoxItem Content="100M 原画" Tag="100000"/>
+                                                <ComboBoxItem Content="50M 超清" Tag="50000"/>
+                                                <ComboBoxItem Content="20M 高清" Tag="20000"/>
+                                            </ComboBox>
+                                        </StackPanel>
+
+                                        <StackPanel Grid.Column="6">
+                                            <TextBlock Text="硬件编码" FontSize="11.5" FontWeight="Medium"
+                                                       Foreground="{StaticResource TextMuted}" Margin="2,0,0,6"/>
+                                            <ComboBox x:Name="CmbPeerCodec" SelectedIndex="0">
+                                                <ComboBoxItem Content="HEVC (H.265)" Tag="hevc"/>
+                                                <ComboBoxItem Content="H.264 通用" Tag="h264"/>
+                                                <ComboBoxItem Content="真彩 4:4:4" Tag="jpeg"/>
+                                            </ComboBox>
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="12"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+
+                                        <Border Grid.Column="0" Style="{StaticResource SoftTile}" Padding="14,11">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                                                    <TextBlock Text="帧率优先" FontSize="13" FontWeight="SemiBold"
+                                                               Foreground="{StaticResource TextPrimary}"/>
+                                                    <TextBlock Text="弱网时优先稳住高帧率流畅度" FontSize="11"
+                                                               Foreground="{StaticResource TextMuted}" Margin="0,2,0,0"
+                                                               TextTrimming="CharacterEllipsis"/>
+                                                </StackPanel>
+                                                <CheckBox Grid.Column="1" x:Name="ChkPeerFpsPriority"
+                                                          Style="{StaticResource UuToggle}" VerticalAlignment="Center"/>
+                                            </Grid>
+                                        </Border>
+
+                                        <Border Grid.Column="2" Style="{StaticResource SoftTile}" Padding="14,11">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                                                    <TextBlock Text="同步远程声音" FontSize="13" FontWeight="SemiBold"
+                                                               Foreground="{StaticResource TextPrimary}"/>
+                                                    <TextBlock Text="10ms 低延迟实时回传电脑音频" FontSize="11"
+                                                               Foreground="{StaticResource TextMuted}" Margin="0,2,0,0"
+                                                               TextTrimming="CharacterEllipsis"/>
+                                                </StackPanel>
+                                                <CheckBox Grid.Column="1" x:Name="ChkPeerAudio"
+                                                          Style="{StaticResource UuToggle}" IsChecked="True" VerticalAlignment="Center"/>
+                                            </Grid>
+                                        </Border>
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+
+                            <Border x:Name="RemotePeerPinCard" Style="{StaticResource SettingCard}" Visibility="Collapsed" Padding="18,12">
+                                <Grid>
+                                    <StackPanel VerticalAlignment="Center" Margin="0,0,210,0">
+                                        <TextBlock Text="6 位安全连接密码" FontSize="13" FontWeight="SemiBold"/>
+                                        <TextBlock Text="可在此预先填入，或在进入桌面时输入" FontSize="11.5" Foreground="{StaticResource TextMuted}"/>
+                                    </StackPanel>
+                                    <Border Background="{StaticResource BgSoft}" BorderBrush="{StaticResource BorderStrong}"
+                                            BorderThickness="1" CornerRadius="8" Width="180" Height="32"
+                                            HorizontalAlignment="Right" VerticalAlignment="Center" Padding="8,2">
+                                        <PasswordBox x:Name="PwdRemotePeerPin" Background="Transparent" BorderThickness="0"
+                                                     FontFamily="Consolas" FontSize="14" VerticalContentAlignment="Center"/>
+                                    </Border>
+                                </Grid>
+                            </Border>
                         </StackPanel>
                     </ScrollViewer>
 
@@ -783,6 +1113,50 @@
                                         </Grid>
                                     </Border>
 
+                                    <TextBlock Text="开机与锁屏自动解锁" Style="{StaticResource SectionCaption}"/>
+
+                                    <Border Style="{StaticResource SettingCard}">
+                                        <StackPanel>
+                                            <Grid>
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,104,0">
+                                                    <Border Style="{StaticResource IconBadge}" Background="{StaticResource UuGreenSoft}">
+                                                        <Path Data="M4.5,7.5 V5.2 A3.5,3.5 0 0 1 11.2,3.8 M3.2,7.5 H12.8 C13.4,7.5 13.8,7.9 13.8,8.5 V13.5 C13.8,14.1 13.4,14.5 12.8,14.5 H3.2 C2.6,14.5 2.2,14.1 2.2,13.5 V8.5 C2.2,7.9 2.6,7.5 3.2,7.5 Z M8,10.2 V12.2"
+                                                              Stroke="{StaticResource UuGreen}" StrokeThickness="1.55"
+                                                              StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                                              Width="16" Height="16" Stretch="Uniform"/>
+                                                    </Border>
+                                                    <StackPanel VerticalAlignment="Center">
+                                                        <TextBlock Text="开机/锁屏时自动输入密码进入桌面" FontSize="14" FontWeight="SemiBold"/>
+                                                        <TextBlock x:Name="TxtAutoUnlockSub"
+                                                                   Text="保存 Windows 锁屏 PIN 或登录密码后，手机远程连接若处于锁屏界面将自动解锁进桌面（Windows DPAPI 本地加密存储）"
+                                                                   FontSize="12" Foreground="{StaticResource TextMuted}" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                                                    </StackPanel>
+                                                </StackPanel>
+                                                <CheckBox x:Name="ChkAutoUnlock" Style="{StaticResource UuToggle}" HorizontalAlignment="Right"
+                                                          Checked="ChkAutoUnlock_Changed" Unchecked="ChkAutoUnlock_Changed"/>
+                                            </Grid>
+
+                                            <Grid Margin="44,12,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Border Grid.Column="0" Background="{StaticResource BgSoft}" BorderBrush="{StaticResource BorderStrong}"
+                                                        BorderThickness="1" CornerRadius="8" Padding="10,4" Margin="0,0,8,0">
+                                                    <PasswordBox x:Name="PwdAutoUnlock" Background="Transparent" BorderThickness="0"
+                                                                 FontSize="13" VerticalContentAlignment="Center" Foreground="{StaticResource TextPrimary}"/>
+                                                </Border>
+                                                <Button Grid.Column="1" Content="加密保存密码" Style="{StaticResource UuOutlineBtn}" Margin="0,0,8,0"
+                                                        Click="BtnSaveAutoUnlockPwd_Click"/>
+                                                <Button Grid.Column="2" Content="清除" Style="{StaticResource UuOutlineBtn}"
+                                                        Click="BtnClearAutoUnlockPwd_Click"/>
+                                            </Grid>
+                                            <TextBlock x:Name="TxtAutoUnlockStatus" Text="未设置本机锁屏密码（也可直接在手机端配置并自动同步）"
+                                                       FontSize="11.5" Foreground="{StaticResource TextMuted}" Margin="44,6,0,0"/>
+                                        </StackPanel>
+                                    </Border>
+
                                     <TextBlock Text="剪贴板与设备标识" Style="{StaticResource SectionCaption}"/>
 
                                     <Border Style="{StaticResource SettingCard}">
@@ -954,53 +1328,6 @@
                                             <Button x:Name="BtnCopyIpv6List" Content="复制 IPv6" Style="{StaticResource UuOutlineBtn}"
                                                     HorizontalAlignment="Right" VerticalAlignment="Center" Click="BtnCopyIpv6List_Click"/>
                                         </Grid>
-                                    </Border>
-
-                                    <!-- Optional Self-Hosted WAN Signaling / Relay Server Config Card (Blank by default!) -->
-                                    <TextBlock Text="自定义公网信令 / 中继服务器（可选 · 留空为纯局域网模式）" Style="{StaticResource SectionCaption}"/>
-                                    <Border Style="{StaticResource SettingCard}">
-                                        <StackPanel>
-                                            <Grid Margin="0,0,0,12">
-                                                <StackPanel Margin="0,0,90,0">
-                                                    <TextBlock Text="启用自建公网信令 / P2P 穿透服务" FontSize="14" FontWeight="SemiBold"/>
-                                                    <TextBlock Text="默认留空，纯局域网零配置即可满速直连；如需异网/5G 远控，可自行填写自建服务器地址与密钥"
-                                                               FontSize="12" Foreground="{StaticResource TextMuted}" Margin="0,3,0,0" TextWrapping="Wrap"/>
-                                                </StackPanel>
-                                                <CheckBox x:Name="ChkRelayEnabled" Style="{StaticResource UuToggle}" HorizontalAlignment="Right"
-                                                          VerticalAlignment="Center"/>
-                                            </Grid>
-                                            <Grid Margin="0,0,0,10">
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="2*"/>
-                                                    <ColumnDefinition Width="10"/>
-                                                    <ColumnDefinition Width="100"/>
-                                                </Grid.ColumnDefinitions>
-                                                <StackPanel Grid.Column="0">
-                                                    <TextBlock Text="服务器地址（IP 或域名，留空禁用）" FontSize="11.5" Foreground="{StaticResource TextMuted}" Margin="0,0,0,4"/>
-                                                    <TextBox x:Name="TxtRelayHost" Height="34" VerticalContentAlignment="Center" Padding="10,0"
-                                                             FontFamily="Consolas" FontSize="12.5" BorderBrush="{StaticResource BorderSubtle}"/>
-                                                </StackPanel>
-                                                <StackPanel Grid.Column="2">
-                                                    <TextBlock Text="端口" FontSize="11.5" Foreground="{StaticResource TextMuted}" Margin="0,0,0,4"/>
-                                                    <TextBox x:Name="TxtRelayPort" Text="18443" Height="34" VerticalContentAlignment="Center" Padding="10,0"
-                                                             FontFamily="Consolas" FontSize="12.5" BorderBrush="{StaticResource BorderSubtle}"/>
-                                                </StackPanel>
-                                            </Grid>
-                                            <Grid>
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="*"/>
-                                                    <ColumnDefinition Width="10"/>
-                                                    <ColumnDefinition Width="Auto"/>
-                                                </Grid.ColumnDefinitions>
-                                                <StackPanel Grid.Column="0">
-                                                    <TextBlock Text="访问密钥（Token）" FontSize="11.5" Foreground="{StaticResource TextMuted}" Margin="0,0,0,4"/>
-                                                    <TextBox x:Name="TxtRelayToken" Height="34" VerticalContentAlignment="Center" Padding="10,0"
-                                                             FontFamily="Consolas" FontSize="12.5" BorderBrush="{StaticResource BorderSubtle}"/>
-                                                </StackPanel>
-                                                <Button Grid.Column="2" Content="保存配置" Style="{StaticResource UuOutlineBtn}"
-                                                        VerticalAlignment="Bottom" Height="34" Padding="16,0" Click="BtnSaveRelayConfig_Click"/>
-                                            </Grid>
-                                        </StackPanel>
                                     </Border>
 
                                     <TextBlock Text="本机网络适配器与在线通道" Style="{StaticResource SectionCaption}"/>

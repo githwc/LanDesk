@@ -1,35 +1,115 @@
 <div align="center">
 
-# 🖥️ LanDesk — 极速开源局域网远程桌面（Windows + Android）
+# 🖥️ 逆向UU远程UI-LanDesk
 
-**4K / 2K 120~144fps GPU 零拷贝硬件编码 · Glisse 零马赛克液态玻璃 UI · 虚拟 Xbox 360 手柄 · 系统服务锁屏解锁**
+**1:1 像素级还原网易 UU 远程桌面端 UI 与全套多级控制中心 · 4K/2K 120~144fps GPU 零拷贝硬件编码 · PC 互控 & Android/平板远控 · Glisse 零马赛克液态玻璃**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg)](LICENSE)
 [![Windows PC](https://img.shields.io/badge/Windows_Host-.NET_8_WPF_x64-0891B2.svg)](pc-host/)
 [![Android Client](https://img.shields.io/badge/Android_Client-Kotlin_API_26+-10B981.svg)](android-client/)
-[![Release](https://img.shields.io/badge/Version-v5.9.0-7C3AED.svg)](https://github.com/HeroShenLong/LanDesk/releases)
+[![Release](https://img.shields.io/badge/Version-v6.3.0-7C3AED.svg)](https://github.com/HeroShenLong/LanDesk/releases)
 
-*局域网零配置开箱即用 · 无内置私有服务器 · 可选留空自建公网信令/中继入口*
+*1:1 复刻网易 UU 远程视觉语言与交互细节 · 纯局域网零配置开箱即用 · 无内置私有服务器 · 留空支持自建公网信令/中继/OTA*
 
 </div>
 
 ---
 
-## ✨ 开源版说明（纯局域网开箱即用）
+## 🎨 为什么要做「逆向UU远程UI-LanDesk」？
 
-- **纯局域网默认零依赖**：本开源仓库仅包含 **Windows PC 被控端** 与 **Android 手机 / 平板控制端**，不含任何私有中继服务器地址、密钥或个人配置。手机与电脑处于同一 Wi-Fi / 局域网即可通过 **UDP 广播 + 组播 + `/24` TCP 探测**三通道自动发现，一键免密极速直连。
-- **可选自建公网入口（默认留空）**：若希望在 5G / 异地网络下通过自建服务器进行信令打洞或中继，PC 端（`设置 → 网络`）与 Android 端（`我的 → 自建公网信令 / 中继服务器（可选）`）均已预留**空白配置表单**，按需自行填写即可启用；留空则保持纯粹的局域网直连模式。
+网易 UU 远程（GameViewer）拥有目前国内远程桌面软件中极其清爽、克制、符合直觉的现代浅色桌面交互语言，但其核心高帧率/高画质/真彩等特性逐步走向商业会员制。
+
+**逆向UU远程UI-LanDesk** 从零基于 **.NET 8 WPF + Direct3D 11 + AMD AMF / NVIDIA NVENC / Intel QSV** 与 **Android Kotlin + AGSL RuntimeShader** 完整自研底层远控引擎，并在 **UI 视觉规范、窗体结构、浏览器式顶部标签栏、控制中心一级菜单及全部 8 组二级级联菜单、右下角实时网络遥测浮窗、扁平化启动参数面板** 上对网易 UU 远程进行了 **1:1 深度还原与细节精修**，同时完全开源、零收费、无任何私有云绑定。
+
+### ✨ UU 远程 UI 还原亮点一览
+
+- **主界面双栏布局还原**：左侧「我的设备」折叠分组（绿点在线指示 + 蓝色 Windows 图标 + 本机/局域网其他电脑无缝切换 + 底部网络就绪角标），右侧全景桌面壁纸卡片（「进入桌面 →」半透明悬浮胶囊 + 4 项横向快捷操作栏 + 实时硬件能力瓷砖 + 现代扁平化默认启动参数面板）。
+- **PC 互控远控窗口 1:1 复刻**：浅灰磨砂浏览器式顶部标签栏（品牌 Logo + 被控端主机名 + 通道安全盾牌 + 白色圆角「显示屏 1」标签 + `+` 快捷新连接 + 4 格满格绿色信号与 `HH:MM:SS` 实时计时器 + 独立静音键 +「控制中心」磨砂胶囊 + 独立一键全屏按钮 + 原生窗控）。
+- **全套多级级联「控制中心」菜单**：纯白圆角卡片 + 柔和阴影 + 蓝色激活圆点 `•` + 矢量线性图标 + 快捷键右对齐标注 + 悬停柔和灰底 + 完整 8 组二级/三级级联子菜单（含内嵌自定义码率滑块、小窗透明度滑块、独立远控音量滑块）。
+- **超越原版的细节增强**：
+  - **全屏自动收起顶部栏**：点击右上角全屏图标（或 `F11` / `Ctrl+Alt+F`）立即进入真全屏并自动隐藏顶部栏，鼠标移至屏幕最顶端即刻丝滑唤出。
+  - **隐藏被控端鼠标（默认开启）**：PC 互控时仅保留控制端本机鼠标，彻底告别双光标重影；支持在「外设」菜单一键切换。
+  - **绝不篡改系统音量**：安装与运行全程严禁修改 Windows 主音量，声音调节仅作用于本地远控播放流。
+  - **D3D11 零冻结渲染**：窗口缩放/全屏切换自动重建 SwapChain，杜绝画面卡死 0 FPS。
 
 ---
 
-## 💎 Glisse 液态玻璃动效与光学交互设计
+## 💻 Windows PC 端整体 UI 展示（1:1 还原 UU 远程）
+
+### 1. 主界面仪表盘 & 局域网远程其他电脑详情页
+
+<div align="center">
+
+| 本机设备首页（UU 远程同款双栏 · 实时壁纸大卡 · 120fps 硬件遥测） | 远程其他电脑页（「进入桌面 →」全景壁纸 · 扁平化默认启动参数面板） |
+| :---: | :---: |
+| <img src="docs/screenshots/pc-home.png" alt="逆向UU远程UI-LanDesk PC主界面仪表盘" width="460"/> | <img src="docs/screenshots/pc-remote-peer.png" alt="逆向UU远程UI-LanDesk 远程连接其他电脑详情页" width="460"/> |
+
+</div>
+
+---
+
+### 2. PC 互控远控窗口主界面 & 控制中心一级菜单
+
+<div align="center">
+
+| 远控窗口主界面（浏览器式顶栏 · 绿色信号计时 · 一键全屏 · 右下角网络状态浮窗） | 控制中心 · 一级总菜单展开（11 项全功能 + 矢量图标 + 快捷键 + 红色退出远控） |
+| :---: | :---: |
+| <img src="docs/screenshots/pc-viewer-main.png" alt="PC互控远控窗口主界面 1:1 还原UU远程顶栏" width="460"/> | <img src="docs/screenshots/pc-viewer-menu-root.png" alt="控制中心一级菜单完整展开" width="460"/> |
+
+</div>
+
+---
+
+### 3. 控制中心全套 8 组二级级联菜单全景展示
+
+以下均为真实运行中的 WPF `RemoteViewerWindow` 实机渲染截图，完整还原 UU 远程「控制中心」的每一项二级菜单：
+
+<div align="center">
+
+| 二级菜单 ①：显示屏与分辨率（跟随当前/被控端 · 4K~720P 多档 · 多屏切换） | 二级菜单 ②：画质 · 帧率 · 编码 · 帧率优先（50M~200M/自定义 · 144~30 帧 · HEVC/真彩4:4:4） |
+| :---: | :---: |
+| <img src="docs/screenshots/pc-viewer-sub-display.png" alt="控制中心二级菜单-显示屏与分辨率" width="460"/> | <img src="docs/screenshots/pc-viewer-sub-quality.png" alt="控制中心二级菜单-画质帧率与硬件编码" width="460"/> |
+
+| 二级菜单 ③：窗口与小窗模式（自适应 / 1:1 实际大小 / 小窗置顶 / 不透明度滑块） | 二级菜单 ④：声音控制（远程声音开关 · 独立远控音量滑块 · 严禁修改系统音量） |
+| :---: | :---: |
+| <img src="docs/screenshots/pc-viewer-sub-window.png" alt="控制中心二级菜单-窗口与小窗不透明度" width="460"/> | <img src="docs/screenshots/pc-viewer-sub-sound.png" alt="控制中心二级菜单-声音与独立增益调节" width="460"/> |
+
+| 二级菜单 ⑤：安全与隐私防窥（结束自动锁屏 · 被控端静音运行 · WDA 防窥模式） | 二级菜单 ⑥：外设与鼠标模式（系统快捷键 · 双向剪贴板 · 隐藏被控端鼠标 · 3D游戏视角锁） |
+| :---: | :---: |
+| <img src="docs/screenshots/pc-viewer-sub-security.png" alt="控制中心二级菜单-安全与隐私防窥" width="460"/> | <img src="docs/screenshots/pc-viewer-sub-peripherals.png" alt="控制中心二级菜单-外设与鼠标模式" width="460"/> |
+
+| 二级菜单 ⑦：工具快捷组合键（Ctrl+Alt+Del / 任务管理器 / Win+D / 防卡键 / 刷新关键帧） | 二级菜单 ⑧：更多与诊断日志（右下角网络状态浮窗 · 全屏自动隐藏顶栏 · 远控诊断日志） |
+| :---: | :---: |
+| <img src="docs/screenshots/pc-viewer-sub-tools.png" alt="控制中心二级菜单-工具快捷组合键" width="460"/> | <img src="docs/screenshots/pc-viewer-sub-more.png" alt="控制中心二级菜单-更多与远控诊断日志" width="460"/> |
+
+</div>
+
+---
+
+### 4. PC 端完整 4 大设置标签页
+
+<div align="center">
+
+| 常规设置（Windows SYSTEM 系统服务 · 锁屏前即上线 · 文件下载目录） | 安全设置（6 位连接密码 · 免密一键直连 · 锁屏自动解锁 · 临时协助码） |
+| :---: | :---: |
+| <img src="docs/screenshots/pc-settings-general.png" alt="PC常规设置与系统服务" width="460"/> | <img src="docs/screenshots/pc-settings-security.png" alt="PC安全与锁屏自动解锁设置" width="460"/> |
+
+| 画面与性能（GPU 零拷贝 4K 120/144fps · WASAPI 48kHz · 多屏与虚拟副屏探测） | 网络设置（纯局域网三通道直连 · 留空可选自建服务器配置卡） |
+| :---: | :---: |
+| <img src="docs/screenshots/pc-settings-perf.png" alt="PC画面与性能设置" width="460"/> | <img src="docs/screenshots/pc-settings-network.png" alt="PC网络与自建服务器设置" width="460"/> |
+
+</div>
+
+---
+
+## 💎 Android 移动端：Glisse 液态玻璃动效与光学交互设计
 
 LanDesk 移动端借鉴 [Glisse](https://glisse.kelvinzhang.com/) 与 Apple 液态玻璃光学语言，在 Android 13+ 上基于原生 **GPU AGSL `RuntimeShader`** 实现了**零马赛克、高帧率实时折射液态玻璃**：
 
 - **13-Tap 双环高斯模糊 + 双线性采样**：显式启用 `BitmapShader.FILTER_MODE_LINEAR` 并配合 640p Choreographer VSync 同步采样，彻底消除 Android AGSL 常见的块状马赛克锯齿。
 - **球面弯月折射 + RGB 色散 + 双层高光边**：边缘依据解析圆角 SDF 计算内收折射与微弱三原色色散，左上主光 + 右下反光勾勒立体水晶轮廓。
 - **WCAG 4.5:1 壁纸自适应墨色**：实时采样玻璃背后的电脑画面亮度与纹理，亮色背景自动切换通透浅色玻璃 + 深色图标，暗色画面自动切换流光深色玻璃 + 纯白图标。
-- **非对称人体工学布局**：左侧快捷键胶囊在仅配置 2 个快捷键时自动收窄并对准前置挖孔下方（避免遮挡）；右侧为全高功能条；呼出输入法/键盘时两侧液态玻璃自动优雅隐藏，收起键盘后自动弹回。
+- **非对称人体工学布局**：左侧快捷键胶囊自动避让前置挖孔；呼出输入法/键盘时两侧液态玻璃自动优雅隐藏，收起键盘后自动弹回。
 
 <div align="center">
 
@@ -53,17 +133,11 @@ LanDesk 移动端借鉴 [Glisse](https://glisse.kelvinzhang.com/) 与 Apple 液�
 
 </div>
 
-- **真实电脑壁纸缩略图**：自动读取并本地缓存每台 Windows 电脑的真实桌面壁纸（离线仍保留显示），点击左侧壁纸图一键直达桌面，点击右侧信息区进入详情页。
-- **Wake-on-LAN 局域网唤醒**：离线卡片自动显示 `⚡ 开机` 按钮，支持局域网魔术包远程唤醒电脑。
-- **独立设备配置记忆**：为每台电脑分别记住分辨率、帧率、码率、编码格式、触控模式与灵敏度。
-
----
-
 ### 2. 横屏实时远控 · 操作抽屉 · 三标签键盘 · 虚拟 Xbox 360 手柄
 
 <div align="center">
 
-| 4K / 2K 120fps 实时远控 + Glisse 双侧液态玻璃快捷栏 | 旗舰侧滑操作抽屉（操控方式 / 画质帧率 / 声音 / 防窥 / 手柄） |
+| 4K / 2K 120fps 实时远控 + Glisse 双侧液态玻璃快捷栏 | 旗舰侧滑操作抽屉（操控方式 / 画质帧率 / 匹配手机屏幕 / 帧率优先 / 防窥 / 手柄） |
 | :---: | :---: |
 | <img src="docs/screenshots/android-remote-desktop.png" alt="Android 横屏实时远控与双侧液态玻璃" width="430"/> | <img src="docs/screenshots/android-remote-drawer.png" alt="Android 侧滑操作抽屉" width="430"/> |
 
@@ -73,12 +147,6 @@ LanDesk 移动端借鉴 [Glisse](https://glisse.kelvinzhang.com/) 与 Apple 液�
 
 </div>
 
-- **抗误触双指矢量手势引擎**：基于夹角余弦与位移比精确区分「双指滚轮」与「双指捏合缩放」，杜绝缩放与滚动互相打架；支持相对触控板、虚拟鼠标（自动隐藏 PC 真光标防重影）、屏幕直触三种操控模式。
-- **三标签键盘面板**：集成「系统输入法（支持中文直输 + 画面智能上抬防遮挡）」「双排常用快捷键网格（可自定义）」「双页全功能电脑键盘（含 `Ctrl / Alt / Shift / Win` 组合键锁 + F1~F12 + 方向键 + 震动反馈）」。
-- **虚拟 Xbox 360 手柄 + 实体手柄透传**：内置半透明双摇杆 / 十字键 / ABXY / 扳机键，亦支持蓝牙/USB 实体手柄与外接蓝牙键盘（含无障碍模式系统快捷键拦截）。
-
----
-
 ### 3. 平板横屏原生适配（如 Xiaomi Pad / 大屏平板）
 
 <div align="center">
@@ -87,40 +155,18 @@ LanDesk 移动端借鉴 [Glisse](https://glisse.kelvinzhang.com/) 与 Apple 液�
 
 </div>
 
-自动识别 `smallestScreenWidthDp >= 600` 的平板设备，开放横竖屏自适应布局、居中悬浮液态玻璃底栏，并在远控时支持外接键盘（`Win / Alt+Tab / Esc / Cmd→Ctrl` 重映射）与蓝牙鼠标指针锁定。
-
 ---
 
-## 💻 Windows PC 被控端真实 WPF 界面展示
-
-PC 端采用 **.NET 8 WPF** 现代浅色轻拟态设计，支持 Windows 11 原生圆角、硬件编码自动探测、单文件轻量部署与 **Windows SYSTEM 系统服务**。
-
-<div align="center">
-
-| 首页仪表盘（真实桌面壁纸卡片 · 实时 FPS/码率遥测 · 一键隐私防窥） | 常规设置（Windows 系统服务重启锁屏前即在线 · 管理员全窗口） |
-| :---: | :---: |
-| <img src="docs/screenshots/pc-home.png" alt="Windows PC 被控端首页仪表盘" width="430"/> | <img src="docs/screenshots/pc-settings-general.png" alt="Windows PC 常规设置与系统服务" width="430"/> |
-
-| 画面与性能（GPU 零拷贝 4K 120/144fps · WASAPI 48kHz · 扩展副屏） | 网络设置（纯局域网三通道直连 · 留空可选自建服务器配置卡） |
-| :---: | :---: |
-| <img src="docs/screenshots/pc-settings-perf.png" alt="Windows PC 画面与性能设置" width="430"/> | <img src="docs/screenshots/pc-settings-network.png" alt="Windows PC 网络与留空自定义服务器设置" width="430"/> |
-
-</div>
-
----
-
-## 🚀 核心功能特性一览
+## 🚀 v6.3.0 核心性能与架构亮点
 
 | 模块 | 核心特性 |
 |---|---|
-| **超低延迟视频管线** | DXGI Desktop Duplication 采集 + **AMD Native AMF / NVIDIA NVENC / Intel QSV** 硬件零拷贝编码（H.265 HEVC / H.264 / JPEG），双线程异步采集与排水，支持 **4K / 2K 120~144fps** 智能 VBR 动态码率。 |
-| **高保真低延迟音频** | 48kHz 立体声 WASAPI 回环采集与 Android `AudioTrack` 低延迟播放；支持虚拟音频隔离与「被控端静音（仅手机出声）」，异常断开自动恢复电脑扬声器。 |
-| **系统级权限与安全** | 内置 Windows SYSTEM 后台服务（`LanDeskService`），**电脑重启到达锁屏界面前即自动上线**，手机可直接输入密码解锁、操控任务管理器与 UAC 弹窗；支持 6 位安全 PIN 码（SHA-256 质询）或局域网免密一键直连。 |
-| **隐私防窥屏** | 基于 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 实现物理屏幕黑屏防窥、手机远控画面不受影响，断开连接自动安全恢复桌面。 |
-| **多显示器 & 无线副屏** | 支持物理多屏切换、虚拟显示器扩展副屏、按手机/平板分辨率自动匹配及断开自动还原。 |
-| **双向断点续传文件传输** | 内置电脑目录浏览与批量上传/下载，支持 `.part` 断点续传与冲突策略（跳过/覆盖/重命名）。 |
-| **局域网零配置穿透** | UDP 广播 (`21119`) + 组播 (`239.255.211.19`) + `/24` 并发 TCP (`21118`) 三通道自动发现，主动绑定物理网卡绕过 Clash / VPN TUN 虚拟代理；支持一键放行 Windows 防火墙与 WOL 远程开机。 |
-| **可选自建公网架构** | 代码内置统一 `ITransport` / `RemoteTransport` 抽象与 STUN + UDP P2P 打洞引擎；默认留空不连任何外部服务器，有需要可自行接入自定义信令/中继服务。 |
+| **4K/2K 120~144fps 零拷贝视频管线** | DXGI Desktop Duplication + **3D Shader GPU NV12 转换** + **AMD Native AMF / NVIDIA NVENC / Intel QSV** 硬件编码，双线程异步采集与排水；v6.3.0 新增 **30s 长 GOP 去关键帧尖刺**、**零浪费 NV12 帧缓存**、**队列忙碌自动跳过重复 4K 帧（防 VCN 拥堵）**、**手机端 90% 周期 VSync 防吞帧节拍** 与 **「匹配手机屏幕」同步对齐手机物理分辨率编码**。 |
+| **1:1 复刻 UU 远程 PC 互控体验** | 完整支持 **PC ↔ PC 互控**（D3D11 + Media Foundation 硬件解码），复刻 UU 远程浅灰浏览器顶栏、控制中心全部 8 组二级级联菜单、一键全屏自动收起顶栏、默认隐藏被控端鼠标（仅显示本机光标）以及内置完整远控诊断日志。 |
+| **低延迟音频（严禁修改系统音量）** | 48kHz 立体声 WASAPI 回环采集 + 10ms 低延迟音频包，全程绝不改动 Windows 系统主音量；支持虚拟音频隔离与「被控端静音运行（仅手机/控制端出声）」。 |
+| **系统级权限与锁屏自动解锁** | 内置 Windows SYSTEM 后台服务（`LanDeskService`），**电脑重启到达锁屏界面前即自动上线**，支持 DPAPI 加密保存锁屏凭据自动解锁、操控任务管理器与 UAC 弹窗。 |
+| **帧率优先 / 画质优先双策略** | 120/144fps 开启「帧率优先」自动保底 100fps（90fps 保底 80fps），并在性能日志握手包内置主机端实际编码器、全部物理显卡及后台录屏/即时回放（如 `AMDRSServ` / OBS）占用诊断遥测。 |
+| **纯局域网开箱即用 + 可选自建公网** | 默认纯局域网零外部依赖（UDP 广播 `21119` + 组播 `239.255.211.19` + `/24` TCP `21118` 三通道自动发现，自动旁路 Clash/VPN TUN 虚拟网卡）；内置完整 STUN + UDP P2P 打洞与自建 OTA 接口（开源版默认留空，按需填写即可）。 |
 
 ---
 
@@ -128,86 +174,53 @@ PC 端采用 **.NET 8 WPF** 现代浅色轻拟态设计，支持 Windows 11 原�
 
 ```mermaid
 flowchart LR
-    subgraph PC["Windows PC 被控端 (.NET 8 WPF + Core)"]
-        CAP["DXGI 桌面复制 / WASAPI 48kHz"] --> ENC["GPU 零拷贝编码 (AMF / NVENC / QSV)"]
+    subgraph PC_HOST["Windows PC 被控端 / 互控控制端 (.NET 8 WPF + Core)"]
+        CAP["DXGI 桌面复制 + 3D Shader NV12"] --> ENC["GPU 零拷贝编码 (AMF / NVENC / QSV)"]
         ENC --> SRV["RemoteHostServer (TCP 21118)"]
-        DISC_PC["三通道 LAN 发现 (UDP 21119 / 组播)"]
+        VIEW["PC 互控窗口 (UU远程 1:1 UI + D3D11硬解)"]
         INJ["Win32 SendInput + ViGEmBus Xbox 360"]
         SRV --> INJ
     end
 
     subgraph NET["局域网直连（默认） / 可选自建服务器"]
         LAN["物理局域网极速直连 (TCP 21118 · 1~3ms)"]
-        OPT["可选自定义信令/中继 (默认留空关闭)"]
+        OPT["可选自定义信令 / 中继 / OTA (默认留空)"]
     end
 
     subgraph ANDROID["Android 控制端 (Kotlin + AGSL)"]
-        CLI["RemoteSessionClient"] --> DEC["MediaCodec 硬件解码 (HEVC / H.264)"]
+        CLI["RemoteSessionClient"] --> DEC["MediaCodec 硬件解码 + 90% VSync 节拍"]
         DEC --> UI["Glisse 液态玻璃 UI + 触控 / 键盘 / 虚拟手柄"]
-        DISC_AND["LanDiscoveryScanner"]
     end
 
     SRV <--> LAN
     LAN <--> CLI
-    DISC_PC <--> DISC_AND
+    LAN <--> VIEW
     SRV -. "可选配置" .-> OPT
     CLI -. "可选配置" .-> OPT
 ```
 
 ---
 
-## ⚡ 快速开始（局域网 3 步即连）
-
-1. **安装 Windows 被控端**：前往 [Releases](https://github.com/HeroShenLong/LanDesk/releases) 下载 `LanDeskHost-Setup-5.9.0.exe` 并安装（自动配置防火墙与锁屏前系统服务）。
-2. **安装 Android 控制端**：在手机或平板上安装 `LanDesk-Client-5.9.0.apk`。
-3. **同局域网一键直连**：确保手机与电脑连接同一路由器 / 局域网，打开手机端 LanDesk，首页将自动发现电脑并加载真实桌面壁纸，点击卡片即可进入 120fps 远程桌面！
-
-> **提示（自定义公网服务器）**：如需跨网 / 5G 远程控制，可在 PC 端 `设置 → 网络 → 启用自建公网信令 / P2P 穿透服务` 与 Android 端 `我的 → 公网信令 / 中继服务器（可选）` 中填入您自建服务器的地址、端口与 Token。详细二进制帧协议请查阅 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
-
----
-
-## 🛠️ 从源码构建
+## ⚡ 快速开始与从源码构建
 
 ### 环境要求
-- **Windows PC 端**：Windows 10 / 11 (x64)、[.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)、（可选）[Inno Setup 6](https://jrsoftware.org/isinfo.php) 用于打包安装包。
-- **Android 端**：JDK 17、Android SDK (API 36)。
+- **PC 端**：Windows 10 / 11 (x64)、[.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)、可选 [Inno Setup 6](https://jrsoftware.org/isinfo.php)
+- **Android 端**：JDK 17+、Android SDK (compileSdk 35)
 
-### 仓库结构
-```text
-LanDesk/
-├── pc-host/
-│   ├── LanDesk.Core/        # 采集、GPU 零拷贝编码、音频、输入/手柄注入、文件传输、LAN/P2P 传输层
-│   ├── LanDesk.Host/        # Windows WPF 现代桌面端 + Windows System Service 锁屏代理
-│   └── LanDesk.Tests/       # 端到端自动化验证套件（25 项核心测试）
-├── android-client/          # Android Kotlin 客户端（Glisse AGSL 液态玻璃、MediaCodec、手势/键盘/手柄）
-├── installer/               # Inno Setup 6 安装包脚本
-├── docs/
-│   ├── PROTOCOL.md          # LanDesk v5.9 二进制协议规范
-│   └── screenshots/         # 真实 UI 截图与动效 GIF
-└── build-all.ps1            # 一键测试、发布 PC 安装包与 Android APK
-```
-
-### 编译与测试命令
-
+### 一键编译
 ```powershell
-# 1. 运行 PC 端 25 项端到端测试（采集 / GPU 编码 / 音频 / 文件传输 / 手柄 / 传输层）
-dotnet run --project pc-host/LanDesk.Tests/LanDesk.Tests.csproj -c Release
+# 1. 编译并验证 Windows PC 端（含无头 WPF XAML 启动自检）
+dotnet build .\pc-host\LanDesk.Host\LanDesk.Host.csproj -c Release
+.\pc-host\LanDesk.Host\bin\Release\net8.0-windows\LanDeskHost.exe --verify-xaml
 
-# 2. 编译 PC 端单文件自包含可执行程序
-dotnet publish pc-host/LanDesk.Host/LanDesk.Host.csproj -c Release -r win-x64 --self-contained true `
-  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true `
-  -o publish/pc-host
-
-# 3. 运行 Android 单元测试并构建 Release APK
-cd android-client
-.\gradlew.bat testDebugUnitTest assembleRelease --no-daemon
-
-# 或直接运行一键全量构建脚本（输出至 dist/）
-.\build-all.ps1
+# 2. 运行 Android 单元测试并构建 Release APK
+cd .\android-client
+.\gradlew.bat :app:testDebugUnitTest :app:assembleRelease
 ```
 
 ---
 
-## 📄 开源协议
+## 📄 开源协议与声明
 
-本项目基于 [MIT License](LICENSE) 开源，欢迎 Star、Fork 与提交 Pull Request！
+- 本项目基于 [MIT License](LICENSE) 开源。
+- 本项目为个人学习与开源局域网远程桌面实践项目，界面交互视觉参考网易 UU 远程设计风格独立使用 WPF / Kotlin 从零实现，未包含任何第三方闭源组件或私有服务地址。

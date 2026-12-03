@@ -57,6 +57,7 @@ public sealed class RemoteHostServer : IDisposable
     private readonly HostAudioMuteController _hostAudioMute = new();
     private readonly DisplayModeController _displayMode = new();
     private readonly HostCursorHider _cursorHider = new();
+    private readonly AutoUnlockController _autoUnlock = new();
 
     private TcpListener? _listener;
     private CancellationTokenSource? _serverCts;
@@ -185,7 +186,7 @@ public sealed class RemoteHostServer : IDisposable
                     ScreenHeight = active.Height,
                     MonitorCount = displays.Count,
                     RequiresPin = _settings.RequirePin,
-                    Version = "5.9.0"
+                    Version = "6.3.0"
                 };
                 await PacketCodec.WriteJsonAsync(transport.Stream, PacketType.DiscoveryQuery, dto, 0, serverCt).ConfigureAwait(false);
             }
@@ -257,13 +258,16 @@ public sealed class RemoteHostServer : IDisposable
         var audioQueue = new ConcurrentQueue<OutboundPacket>();
         var fileQueue = new ConcurrentQueue<OutboundPacket>();
         var videoQueue = new ConcurrentQueue<OutboundPacket>();
-        // Depth-8 zero-bubble video pipeline: overlaps 2-thread DXGI capture, Dual-VCN 4K async AMD AMF encode (inFlight=6),
-        // and Wi-Fi 6 AMPDU bursts cleanly at 4K/2K 120-144 FPS without stalling while AIMD pins RTT low!
-        var videoSlotFree = new SemaphoreSlim(8, 8);
+        // Depth-6 low-jitter video pipeline: feeds Dual-VCN 4K@120fps AMD AMF smoothly over Wi-Fi 6/6E
+        // without micro-backpressure bubbles while avoiding large bufferbloat queues!
+        var videoSlotFree = new SemaphoreSlim(6, 6);
         var writerSignal = new SemaphoreSlim(0, int.MaxValue);
         int liveClientRttMs = 0;
-        long lastVideoWriteMs = 0;
+        long totalVideoWriteMsWindow = 0;
+        int videoWriteCountWindow = 0;
+        long maxVideoWriteMsWindow = 0;
         long totalVideoBytesSentWindow = 0;
+        int totalVideoFramesSentWindow = 0;
         long congestionDrainPauseUntilMs = 0;
         long lastActivityTickMs = Environment.TickCount64;
         string? lastSyncedClipboard = null;
@@ -282,8 +286,8 @@ public sealed class RemoteHostServer : IDisposable
 
         void EnqueueAudio(byte[] payload)
         {
-            // Keep at most 3 queued audio chunks (60ms) so audio never lags behind video
-            while (audioQueue.Count >= 3) audioQueue.TryDequeue(out _);
+            // Keep at most 4 queued 10ms audio chunks (40ms max) so audio stays tightly synced with video
+            while (audioQueue.Count >= 4) audioQueue.TryDequeue(out _);
             audioQueue.Enqueue(new OutboundPacket(PacketType.AudioFrame, payload));
             writerSignal.Release();
         }
@@ -481,7 +485,30 @@ public sealed class RemoteHostServer : IDisposable
             int jpegQuality = Math.Clamp(hello.JpegQuality > 0 ? hello.JpegQuality : 72, 25, 96);
             bool audioWanted = hello.AudioEnabled && _settings.EnableAudio && grantedAudio;
             string wantedCodec = NormalizeCodecPreference(hello.PreferredCodec, _settings.PreferHardwareOrH264);
+            string streamPriority = AdaptiveStreamController.NormalizePriority(hello.StreamPriority);
+            int defaultFloor = targetFps >= 120 ? 100 : (targetFps >= 90 ? 80 : Math.Min(targetFps, 60));
+            int fpsPriorityFloor = Math.Clamp(hello.FpsPriorityFloor ?? defaultFloor, Math.Min(20, targetFps), targetFps);
             bool sessionClipboardEnabled = grantedClipboard;
+
+            // Optional personal-session Windows Lock Screen Auto-Unlock credential
+            string? sessionAutoUnlockPwd = null;
+            if (!isAssistSession && grantedControl)
+            {
+                if (!string.IsNullOrEmpty(hello.AutoUnlockPassword))
+                {
+                    sessionAutoUnlockPwd = hello.AutoUnlockPassword;
+                    if (hello.SaveAutoUnlockOnHost == true)
+                    {
+                        _settings.AutoUnlockEnabled = true;
+                        _settings.SetAutoUnlockPassword(hello.AutoUnlockPassword);
+                        _settings.Save();
+                    }
+                }
+                else if (_settings.AutoUnlockEnabled)
+                {
+                    sessionAutoUnlockPwd = _settings.GetAutoUnlockPassword();
+                }
+            }
 
             // Snapshot real system/custom .ani cursor shapes BEFORE blanking the PC cursor for Virtual Mouse!
             using var cursorCapturer = new CursorShapeCapturer();
@@ -509,6 +536,8 @@ public sealed class RemoteHostServer : IDisposable
                 ProtocolConstants.VideoCodecH264 => "h264",
                 _ => "jpeg"
             };
+            var hostHardwareGpus = HardwareCapabilityProbe.EnumerateHardwareGpus();
+            var hostBgEncoders = HardwareCapabilityProbe.DetectActiveBackgroundEncoders();
 
             await PacketCodec.WriteJsonAsync(transport.Stream, PacketType.HelloAck, new HelloAckDto
             {
@@ -526,7 +555,12 @@ public sealed class RemoteHostServer : IDisposable
                 IsElevated = FirewallHelper.IsAdministrator(),
                 ViewOnlyGranted = !grantedControl,
                 ClipboardGranted = grantedClipboard,
-                Capabilities = hostCaps
+                Capabilities = hostCaps,
+                HostVersion = "6.3.0",
+                EncoderName = encoder.CodecName,
+                CaptureBackend = _capture.ActiveCaptureBackend,
+                HardwareGpus = hostHardwareGpus,
+                BackgroundVideoEncoders = hostBgEncoders
             }, 0, ct).ConfigureAwait(false);
 
             using var sessionLinked = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -582,8 +616,12 @@ public sealed class RemoteHostServer : IDisposable
                                 finally
                                 {
                                     long writeMs = (Stopwatch.GetTimestamp() - wt0) * 1000L / Stopwatch.Frequency;
-                                    Volatile.Write(ref lastVideoWriteMs, writeMs);
+                                    Interlocked.Add(ref totalVideoWriteMsWindow, writeMs);
+                                    Interlocked.Increment(ref videoWriteCountWindow);
+                                    long prevMax = Volatile.Read(ref maxVideoWriteMsWindow);
+                                    if (writeMs > prevMax) Interlocked.Exchange(ref maxVideoWriteMsWindow, writeMs);
                                     Interlocked.Add(ref totalVideoBytesSentWindow, vid.Payload.Length);
+                                    Interlocked.Increment(ref totalVideoFramesSentWindow);
                                     videoSlotFree.Release();
                                 }
                                 continue;
@@ -691,7 +729,7 @@ public sealed class RemoteHostServer : IDisposable
                 IntPtr hiResTimer = SystemPerformanceHelper.CreateHighResTimer();
                 CancellationTokenSource? asyncDrainCts = null;
                 Thread? asyncDrainThread = null;
-                NativeAmfVideoEncoder? asyncDrainBoundEncoder = null;
+                IAsyncPipelinedVideoEncoder? asyncDrainBoundEncoder = null;
 
                 int framesInWindow = 0;
                 long bytesInWindow = 0;
@@ -741,14 +779,14 @@ public sealed class RemoteHostServer : IDisposable
                     try { ctsLocal?.Dispose(); } catch { }
                 }
 
-                void EnsureAsyncDrain(NativeAmfVideoEncoder amf)
+                void EnsureAsyncDrain(IAsyncPipelinedVideoEncoder pipelined)
                 {
-                    if (ReferenceEquals(asyncDrainBoundEncoder, amf) && asyncDrainThread?.IsAlive == true) return;
+                    if (ReferenceEquals(asyncDrainBoundEncoder, pipelined) && asyncDrainThread?.IsAlive == true) return;
                     StopAsyncDrain();
                     var drainCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
                     var dCt = drainCts.Token;
                     asyncDrainCts = drainCts;
-                    asyncDrainBoundEncoder = amf;
+                    asyncDrainBoundEncoder = pipelined;
                     asyncDrainThread = new Thread(() =>
                     {
                         IntPtr drainMmcss = IntPtr.Zero;
@@ -758,7 +796,7 @@ public sealed class RemoteHostServer : IDisposable
                             try { drainMmcss = AvSetMmThreadCharacteristicsW("Games", ref idx); } catch { }
                             while (!dCt.IsCancellationRequested)
                             {
-                                var pkt = amf.WaitForNextEncodedPacket(dCt);
+                                var pkt = pipelined.WaitForNextEncodedPacket(dCt);
                                 if (pkt == null || pkt.Data.Length == 0) continue;
                                 videoSlotFree.Wait(dCt);
                                 EnqueueEncodedPacketFromAnyThread(pkt, Volatile.Read(ref lastSubmittedDisplayId));
@@ -787,22 +825,35 @@ public sealed class RemoteHostServer : IDisposable
                     long nextFrameDeadlineTicks = Stopwatch.GetTimestamp();
                     bool isWanDirect = transport.TransportName.Contains("IPv6", StringComparison.OrdinalIgnoreCase) ||
                                        transport.TransportName.Contains("P2P", StringComparison.OrdinalIgnoreCase);
-                    // On 5G WAN Direct/P2P, start initial IDR cleanly at <= 60 Mbps then ramp immediately up to full user bitrate (100-500 Mbps)!
-                    int effectiveBitrateKbps = isWanDirect && !bitrateCapKbps.HasValue
-                        ? Math.Min(bitrateKbps, 60_000)
-                        : bitrateKbps;
+                    var adaptive = new AdaptiveStreamController(
+                        userMaxWidth: maxWidth,
+                        userTargetFps: targetFps,
+                        userBitrateKbps: bitrateKbps,
+                        priorityMode: streamPriority,
+                        fpsPriorityFloor: fpsPriorityFloor,
+                        isWanDirect: isWanDirect,
+                        hasHardBitrateCap: bitrateCapKbps.HasValue);
+                    int effectiveMaxWidth = adaptive.EffectiveMaxWidth;
+                    int effectiveBitrateKbps = adaptive.EffectiveBitrateKbps;
+                    int lastUserMaxWidth = maxWidth;
+                    int lastUserFps = targetFps;
                     int lastUserBitrateKbps = bitrateKbps;
+                    string lastStreamPriority = streamPriority;
+                    int lastFpsFloor = fpsPriorityFloor;
                     int vcnWarmupBurstRemaining = (videoW >= 3840 && targetFps >= 90) ? 6 : 0;
                     int baselineRttMs = 0;
                     double emaWriteMs = 0;
+                    int lastQueueDelayMs = 0;
+                    double lastMeasuredWireFps = targetFps;
                     long lastCcCheckMs = 0;
-                    long lastCongestionMs = 0;
                     long ccByteWindowStartMs = swClock.ElapsedMilliseconds;
+                    long low4kFpsSinceMs = 0;
+                    bool vcnContentionHintSent = false;
 
                     while (!sessionToken.IsCancellationRequested)
                     {
-                        int curMaxW, curFps, curBitrate, curJpegQ;
-                        string curCodec;
+                        int curMaxW, curFps, curBitrate, curJpegQ, curFpsFloor;
+                        string curCodec, curPriority;
                         bool rebuild;
                         bool forceNow;
 
@@ -813,23 +864,49 @@ public sealed class RemoteHostServer : IDisposable
                             curBitrate = bitrateKbps;
                             curJpegQ = jpegQuality;
                             curCodec = wantedCodec;
+                            curPriority = streamPriority;
+                            curFpsFloor = fpsPriorityFloor;
                             rebuild = configDirty;
                             forceNow = forceImmediateFrame;
                             configDirty = false;
                             forceImmediateFrame = false;
                         }
 
-                        if (curBitrate != lastUserBitrateKbps)
+                        if (curMaxW != lastUserMaxWidth || curFps != lastUserFps || curBitrate != lastUserBitrateKbps ||
+                            !string.Equals(curPriority, lastStreamPriority, StringComparison.Ordinal) || curFpsFloor != lastFpsFloor)
                         {
+                            bool userBitrateOnly = curBitrate != lastUserBitrateKbps &&
+                                                   curMaxW == lastUserMaxWidth &&
+                                                   curFps == lastUserFps &&
+                                                   string.Equals(curPriority, lastStreamPriority, StringComparison.Ordinal) &&
+                                                   curFpsFloor == lastFpsFloor;
+                            lastUserMaxWidth = curMaxW;
+                            lastUserFps = curFps;
                             lastUserBitrateKbps = curBitrate;
-                            effectiveBitrateKbps = curBitrate;
+                            lastStreamPriority = curPriority;
+                            lastFpsFloor = curFpsFloor;
+
+                            if (userBitrateOnly)
+                            {
+                                adaptive.OnUserBitrateChanged(curBitrate);
+                            }
+                            else
+                            {
+                                adaptive.Configure(curMaxW, curFps, curBitrate, curPriority, curFpsFloor, isWanDirect, bitrateCapKbps.HasValue, resetState: false);
+                            }
+                            if (adaptive.EffectiveMaxWidth != effectiveMaxWidth)
+                            {
+                                effectiveMaxWidth = adaptive.EffectiveMaxWidth;
+                                rebuild = true;
+                            }
+                            effectiveBitrateKbps = adaptive.EffectiveBitrateKbps;
                         }
 
-                        // Real-time Anti-Bufferbloat Congestion Controller (Baseline-RTT-Aware AIMD for LAN Wi-Fi AND 5G WAN P2P/IPv6!)
+                        // Real-time Anti-Bufferbloat + Dual-Policy (Quality Priority vs FPS Priority) Controller!
                         long nowElapsedMs = swClock.ElapsedMilliseconds;
                         if (nowElapsedMs < Volatile.Read(ref congestionDrainPauseUntilMs))
                         {
-                            Thread.Sleep(6);
+                            Thread.Sleep(5);
                             continue;
                         }
 
@@ -837,12 +914,19 @@ public sealed class RemoteHostServer : IDisposable
                         {
                             long dtWindow = Math.Max(1, nowElapsedMs - ccByteWindowStartMs);
                             long sentBytes = Interlocked.Exchange(ref totalVideoBytesSentWindow, 0);
+                            int sentFrames = Interlocked.Exchange(ref totalVideoFramesSentWindow, 0);
+                            long sumWriteMs = Interlocked.Exchange(ref totalVideoWriteMsWindow, 0);
+                            int writeCnt = Interlocked.Exchange(ref videoWriteCountWindow, 0);
+                            long maxWriteMs = Interlocked.Exchange(ref maxVideoWriteMsWindow, 0);
                             ccByteWindowStartMs = nowElapsedMs;
                             lastCcCheckMs = nowElapsedMs;
 
-                            int actualWireKbps = (int)Math.Clamp(sentBytes * 8L / dtWindow, 1000L, 500_000L);
-                            long wMs = Volatile.Read(ref lastVideoWriteMs);
-                            emaWriteMs = emaWriteMs * 0.55 + wMs * 0.45;
+                            int actualWireKbps = (int)Math.Clamp(sentBytes * 8L / dtWindow, 500L, 500_000L);
+                            double actualWireFps = sentFrames * 1000.0 / dtWindow;
+                            lastMeasuredWireFps = lastMeasuredWireFps * 0.4 + actualWireFps * 0.6;
+                            // True per-window average write latency (resets to 0ms on idle — NEVER stuck on stale spikes!)
+                            double avgWriteMs = writeCnt > 0 ? (double)sumWriteMs / writeCnt : 0.0;
+                            emaWriteMs = writeCnt > 0 ? (emaWriteMs * 0.55 + avgWriteMs * 0.45) : (emaWriteMs * 0.5);
                             int rttMs = Volatile.Read(ref liveClientRttMs);
                             if (rttMs > 0)
                             {
@@ -850,78 +934,103 @@ public sealed class RemoteHostServer : IDisposable
                                     baselineRttMs = Math.Clamp(rttMs, 2, isWanDirect ? 75 : 20);
                             }
                             int queueDelayMs = (rttMs > 0 && baselineRttMs > 0) ? Math.Max(0, rttMs - baselineRttMs) : rttMs;
-                            int severeQueueThresh = isWanDirect ? 105 : 95;
-                            int mildQueueThresh = isWanDirect ? 55 : 48;
-                            int cleanQueueThresh = isWanDirect ? 28 : 22;
-                            long severeWriteThresh = isWanDirect ? 75 : 85;
-                            long mildWriteThresh = isWanDirect ? 32 : 28;
+                            lastQueueDelayMs = queueDelayMs;
 
-                            if (queueDelayMs >= severeQueueThresh || wMs >= severeWriteThresh || emaWriteMs >= (isWanDirect ? 45.0 : 42.0))
+                            bool screenActiveNow = (Environment.TickCount64 - Volatile.Read(ref lastActivityTickMs)) < 2500;
+                            var ccAction = adaptive.Evaluate(new AdaptiveStreamMetrics(
+                                NowMs: nowElapsedMs,
+                                ActualWireFps: actualWireFps,
+                                ActualWireKbps: actualWireKbps,
+                                LastWriteMs: maxWriteMs,
+                                EmaWriteMs: emaWriteMs,
+                                QueueDelayMs: queueDelayMs,
+                                IsWanDirect: isWanDirect,
+                                VideoQueueDepth: videoQueue.Count,
+                                SentFramesInWindow: sentFrames,
+                                ScreenActive: screenActiveNow));
+
+                            if (ccAction.ResolutionChanged)
                             {
-                                int wireSafe = Math.Max(6_000, (int)(actualWireKbps * 0.78));
-                                int stepped = Math.Max(6_000, effectiveBitrateKbps * 68 / 100);
-                                int nextBr = Math.Min(effectiveBitrateKbps, Math.Min(wireSafe, stepped));
-                                if (nextBr != effectiveBitrateKbps)
+                                effectiveMaxWidth = ccAction.NewMaxWidth;
+                                effectiveBitrateKbps = ccAction.NewBitrateKbps;
+                                rebuild = true;
+                                if (!string.IsNullOrEmpty(ccAction.NoticeMessage))
                                 {
-                                    effectiveBitrateKbps = nextBr;
-                                    encoder.UpdateDynamicBitrate(effectiveBitrateKbps);
+                                    EmitLog(ccAction.NoticeMessage);
+                                    EnqueueControl(PacketType.HostNotice, Encoding.UTF8.GetBytes(ccAction.NoticeMessage));
                                 }
-                                lastCongestionMs = nowElapsedMs;
-                                // Only pause encoding when standing RTT queue is genuinely backed up (never on a single 4K IDR burst!)
-                                if (queueDelayMs >= severeQueueThresh || emaWriteMs >= 45.0)
-                                    Volatile.Write(ref congestionDrainPauseUntilMs, nowElapsedMs + 14);
                             }
-                            else if (queueDelayMs >= mildQueueThresh || wMs >= mildWriteThresh || emaWriteMs >= (isWanDirect ? 22.0 : 18.0))
+                            else if (ccAction.BitrateChanged)
                             {
-                                int wireSafe = Math.Max(8_000, (int)(actualWireKbps * 0.90));
-                                int stepped = Math.Max(8_000, effectiveBitrateKbps * 82 / 100);
-                                int nextBr = Math.Min(effectiveBitrateKbps, Math.Min(wireSafe, stepped));
-                                if (nextBr != effectiveBitrateKbps)
-                                {
-                                    effectiveBitrateKbps = nextBr;
-                                    encoder.UpdateDynamicBitrate(effectiveBitrateKbps);
-                                }
-                                lastCongestionMs = nowElapsedMs;
-                            }
-                            else if (effectiveBitrateKbps < curBitrate &&
-                                     (queueDelayMs <= cleanQueueThresh) &&
-                                     emaWriteMs <= (isWanDirect ? 10.0 : 7.5) &&
-                                     (nowElapsedMs - lastCongestionMs) >= (isWanDirect ? 850 : 1200))
-                            {
-                                int nextBr = Math.Min(curBitrate, Math.Max(effectiveBitrateKbps + 16_000, effectiveBitrateKbps * 135 / 100));
-                                effectiveBitrateKbps = nextBr;
+                                effectiveBitrateKbps = ccAction.NewBitrateKbps;
                                 encoder.UpdateDynamicBitrate(effectiveBitrateKbps);
-                                lastCongestionMs = nowElapsedMs - 400;
+                            }
+
+                            if (ccAction.PauseBriefly && ccAction.PauseMs > 0)
+                            {
+                                Volatile.Write(ref congestionDrainPauseUntilMs, nowElapsedMs + ccAction.PauseMs);
+                            }
+
+                            // Actionable Software VCN-Contention Hint (one-time per session, NEVER blames GPU hardware!):
+                            // If 4K >= 90fps in "quality" mode is held below 72% target FPS for >= 4s on a healthy LAN
+                            // while AMDRSServ / OBS / background recorder is running, inform the user how to unlock 120fps!
+                            if (!vcnContentionHintSent &&
+                                curPriority == "quality" &&
+                                effectiveMaxWidth >= 3840 &&
+                                curFps >= 90 &&
+                                screenActiveNow &&
+                                videoQueue.Count <= 2 &&
+                                emaWriteMs < 15.0 &&
+                                actualWireFps >= 20.0 &&
+                                actualWireFps < curFps * 0.72)
+                            {
+                                if (low4kFpsSinceMs == 0) low4kFpsSinceMs = nowElapsedMs;
+                                if (nowElapsedMs - low4kFpsSinceMs >= 4000)
+                                {
+                                    vcnContentionHintSent = true;
+                                    var liveBg = HardwareCapabilityProbe.DetectActiveBackgroundEncoders();
+                                    string bgTag = liveBg.Count > 0 ? $"（检测到 {string.Join(" / ", liveBg)} 占用编码通道）" : "";
+                                    string hint = $"当前 4K 编码约 {actualWireFps:0}fps{bgTag}；开启「匹配手机屏幕」或「帧率优先」即可满帧运行";
+                                    EmitLog(hint);
+                                    EnqueueControl(PacketType.HostNotice, Encoding.UTF8.GetBytes(hint));
+                                }
+                            }
+                            else
+                            {
+                                low4kFpsSinceMs = 0;
                             }
                         }
 
                         bool frameSubmittedOrSent = false;
+                        int activeCaptureMaxW = Math.Clamp(effectiveMaxWidth, 480, curMaxW);
 
                         if (rebuild && encoder != null)
                         {
                             StopAsyncDrain();
                             var disp = _capture.GetActiveDisplay();
-                            var (rw, rh) = _capture.ComputeOutputSize(disp.Width, disp.Height, curMaxW);
+                            var (rw, rh) = _capture.ComputeOutputSize(disp.Width, disp.Height, activeCaptureMaxW);
                             encoder.Dispose();
-                            encoder = CreateEncoderWithFallback(curCodec, rw, rh, curFps, curBitrate, curJpegQ);
+                            encoder = CreateEncoderWithFallback(curCodec, rw, rh, curFps, effectiveBitrateKbps, curJpegQ);
                             vcnWarmupBurstRemaining = (rw >= 3840 && curFps >= 90) ? 6 : 0;
                             forceNow = true;
                         }
 
-                        // DWM-Synchronized Early-Wake Active-Cadence Pacing (True Glass-Smooth 2K/4K @ 120/144 FPS!):
-                        // - Prevents Xiaomi HyperOS / Samsung LTPO AMOLED from dropping 120Hz -> 60/90Hz while active (< 3s).
-                        // - Eliminates 160Hz-vs-120fps duplicate/skip beat-frequency aliasing: we wake up 1.5ms BEFORE
-                        //   nextFrameDeadlineTicks and pass dxgiTimeout=2ms to AcquireNextFrame so DXGI wakes on the EXACT
-                        //   microsecond DWM presents a brand-new unique frame (zero missed VSyncs, zero stale duplicates!).
+                        // DWM-Synchronized Event-Driven Active-Cadence Pacing (True Glass-Smooth 2K/4K @ 120/144 FPS!):
+                        // - Only suppress active cadence under GENUINE severe queue backlog (>= 4 queued frames or >= 25ms write lag),
+                        //   NEVER on normal 1-frame async AMF pipeline overlap!
+                        // - Wait up to 2ms in AcquireNextFrame during high-Hz active streaming so we lock onto the exact DWM VSync
+                        //   present instead of spinning blindly on stale textures.
+                        // - Idle keepalive floor = 100ms (10fps) instead of 250ms (4fps) so desktop HUD never looks stalled!
                         long nowTick64 = Environment.TickCount64;
-                        bool recentlyActive = !bitrateCapKbps.HasValue && curFps >= 90 && (nowTick64 - Volatile.Read(ref lastActivityTickMs)) < 3000;
+                        bool linkConstrained = videoQueue.Count >= 4 || emaWriteMs >= 25.0 || lastQueueDelayMs >= 80;
+                        bool recentlyActive = !bitrateCapKbps.HasValue && !linkConstrained && curFps >= 90 && (nowTick64 - Volatile.Read(ref lastActivityTickMs)) < 3000;
                         bool wantGpuNv12 = encoder?.PrefersGpuNv12 == true;
-                        bool skipUnchanged = !forceNow && !recentlyActive && (nowTick64 - Volatile.Read(ref lastEmitTickMs)) < 250;
+                        bool skipUnchanged = !forceNow && !recentlyActive && (nowTick64 - Volatile.Read(ref lastEmitTickMs)) < 100;
                         int frameIntervalMs = Math.Max(4, 1000 / Math.Max(10, curFps));
-                        int dxgiTimeout = recentlyActive ? 2 : (curFps >= 90 ? 2 : Math.Min(frameIntervalMs, 8));
+                        int dxgiTimeout = recentlyActive ? 0 : (curFps >= 90 ? 1 : Math.Min(frameIntervalMs, 8));
 
                         var frame = _capture.CaptureFrame(
-                            curMaxW,
+                            activeCaptureMaxW,
                             dxgiTimeoutMs: dxgiTimeout,
                             preferGpuNv12: wantGpuNv12,
                             skipIfUnchanged: skipUnchanged);
@@ -929,6 +1038,19 @@ public sealed class RemoteHostServer : IDisposable
                         if (_capture.LastFrameHadDesktopOrCursorChange)
                         {
                             Volatile.Write(ref lastActivityTickMs, nowTick64);
+                        }
+
+                        // ZERO-WASTE VCN PROTECTION (UU Remote / Parsec / Sunshine architecture):
+                        // When DWM had NO new desktop pixels & no cursor change (cached NV12 reuse) AND our async
+                        // hardware encoder ALREADY has >= 2 frames queued in VCN/NVENC, NEVER flood VCN with
+                        // duplicate 4K frames! Normal 1-frame async overlap stays full 120/144fps.
+                        if (frame != null &&
+                            !forceNow &&
+                            _capture.LastFrameWasCachedReuse &&
+                            encoder is IAsyncPipelinedVideoEncoder chkPipe &&
+                            chkPipe.InFlightCount >= 2)
+                        {
+                            frame = null;
                         }
 
                         if (frame == null && encoder != null && asyncDrainThread == null)
@@ -945,24 +1067,24 @@ public sealed class RemoteHostServer : IDisposable
                         else if (frame != null)
                         {
                             var liveD3D = frame.D3DDevice ?? _capture.SharedD3DDevice;
-                            bool needDeviceRebind = liveD3D != null && encoder is NativeAmfVideoEncoder amfChk && amfChk.BoundD3DDevice != liveD3D;
+                            bool needDeviceRebind = liveD3D != null && encoder is IAsyncPipelinedVideoEncoder pipeChk && pipeChk.BoundD3DDevice != liveD3D;
                             if (encoder == null || encoder.Width != frame.Width || encoder.Height != frame.Height || needDeviceRebind)
                             {
                                 StopAsyncDrain();
                                 encoder?.Dispose();
-                                encoder = CreateEncoderWithFallback(curCodec, frame.Width, frame.Height, curFps, curBitrate, curJpegQ);
+                                encoder = CreateEncoderWithFallback(curCodec, frame.Width, frame.Height, curFps, effectiveBitrateKbps, curJpegQ);
                                 if (frame.BgraData == null && !encoder.PrefersGpuNv12)
                                 {
-                                    frame = _capture.CaptureFrame(curMaxW, 8, preferGpuNv12: false, skipIfUnchanged: false);
+                                    frame = _capture.CaptureFrame(activeCaptureMaxW, 8, preferGpuNv12: false, skipIfUnchanged: false);
                                 }
                             }
 
-                            if (frame != null && encoder is NativeAmfVideoEncoder amfAsync)
+                            if (frame != null && encoder is IAsyncPipelinedVideoEncoder asyncPipe && asyncPipe.SupportsAsyncPipeline)
                             {
-                                // FAST PATH: TRUE 2-THREAD ASYNC AMF PIPELINE (~0.15ms submit, zero QueryOutput stall!)
+                                // FAST PATH: TRUE 2-THREAD ASYNC ZERO-COPY PIPELINE (AMD AMF + NVIDIA NVENC + Intel QSV + Win11 DX12!)
                                 Volatile.Write(ref lastSubmittedDisplayId, frame.DisplayId);
-                                EnsureAsyncDrain(amfAsync);
-                                if (amfAsync.SubmitFrameOnly(frame, swClock.Elapsed.Ticks, sessionToken))
+                                EnsureAsyncDrain(asyncPipe);
+                                if (asyncPipe.SubmitFrameOnly(frame, swClock.Elapsed.Ticks, sessionToken))
                                 {
                                     frameSubmittedOrSent = true;
                                 }
@@ -1151,7 +1273,10 @@ public sealed class RemoteHostServer : IDisposable
                     {
                         case PacketType.InputMouse:
                             // 100% LOCK-FREE display snapshot + non-blocking input worker!
-                            Volatile.Write(ref lastActivityTickMs, Environment.TickCount64);
+                            // When remote cursor is hidden in video, pure mouse move (action=0) only triggers encoding if DWM
+                            // actually repaints pixels (hover/drag); clicks & wheel always wake high-cadence immediately!
+                            if (!_capture.HideCursorInVideo || (pkt.Value.Payload.Length > 0 && pkt.Value.Payload[0] != 0))
+                                Volatile.Write(ref lastActivityTickMs, Environment.TickCount64);
                             if (grantedControl) _input.HandleMousePacket(pkt.Value.Payload, _capture.GetActiveDisplay());
                             break;
 
@@ -1330,7 +1455,25 @@ public sealed class RemoteHostServer : IDisposable
                                     if (scfg.Fps.HasValue)
                                     {
                                         int nf = Math.Clamp(scfg.Fps.Value, 10, 144);
-                                        if (nf != targetFps) { targetFps = nf; anyEncoderChange = true; }
+                                        if (nf != targetFps)
+                                        {
+                                            targetFps = nf;
+                                            fpsPriorityFloor = Math.Clamp(fpsPriorityFloor, Math.Min(20, targetFps), targetFps);
+                                            anyEncoderChange = true;
+                                        }
+                                    }
+                                    if (!string.IsNullOrWhiteSpace(scfg.StreamPriority))
+                                    {
+                                        string np = AdaptiveStreamController.NormalizePriority(scfg.StreamPriority);
+                                        if (!string.Equals(np, streamPriority, StringComparison.Ordinal))
+                                        {
+                                            streamPriority = np;
+                                            forceImmediateFrame = true;
+                                        }
+                                    }
+                                    if (scfg.FpsPriorityFloor.HasValue)
+                                    {
+                                        fpsPriorityFloor = Math.Clamp(scfg.FpsPriorityFloor.Value, Math.Min(20, targetFps), targetFps);
                                     }
                                     if (scfg.BitrateKbps.HasValue)
                                     {
@@ -1370,9 +1513,39 @@ public sealed class RemoteHostServer : IDisposable
                                 if (scfg.AudioEnabled.HasValue)
                                     StartOrStopAudio(scfg.AudioEnabled.Value && _settings.EnableAudio && grantedAudio);
 
-                                if (anyEncoderChange || scfg.DisplayId.HasValue || scfg.TabletExtendedMode == true)
+                                if (!isAssistSession && grantedControl && (!string.IsNullOrEmpty(scfg.AutoUnlockPassword) || scfg.AutoUnlockNow == true))
                                 {
-                                    EmitLog($"流参数更新: 屏幕={_capture.GetActiveDisplay().Name}, 编码={wantedCodec.ToUpper()}, MaxW={maxWidth}, {targetFps}fps, {bitrateKbps / 1000.0:0.0}Mbps");
+                                    if (!string.IsNullOrEmpty(scfg.AutoUnlockPassword))
+                                    {
+                                        sessionAutoUnlockPwd = scfg.AutoUnlockPassword;
+                                        if (scfg.SaveAutoUnlockOnHost == true)
+                                        {
+                                            _settings.AutoUnlockEnabled = true;
+                                            _settings.SetAutoUnlockPassword(scfg.AutoUnlockPassword);
+                                            _settings.Save();
+                                            EmitLog("已加密保存电脑锁屏自动解锁密码 (DPAPI)");
+                                        }
+                                    }
+                                    string? unlockCred = !string.IsNullOrEmpty(sessionAutoUnlockPwd)
+                                        ? sessionAutoUnlockPwd
+                                        : (_settings.AutoUnlockEnabled ? _settings.GetAutoUnlockPassword() : null);
+                                    if (!string.IsNullOrEmpty(unlockCred) && (scfg.AutoUnlockNow == true || DesktopSwitchHelper.IsWindowsLockScreenActive()))
+                                    {
+                                        _ = Task.Run(async () =>
+                                        {
+                                            var (_, _, unlockNotice) = await _autoUnlock.TryUnlockIfLockedAsync(
+                                                _input, unlockCred, isManualRetry: scfg.AutoUnlockNow == true, EmitLog, sessionToken).ConfigureAwait(false);
+                                            if (!string.IsNullOrEmpty(unlockNotice) && !sessionToken.IsCancellationRequested)
+                                                EnqueueControl(PacketType.HostNotice, Encoding.UTF8.GetBytes(unlockNotice));
+                                        }, sessionToken);
+                                    }
+                                }
+
+                                if (anyEncoderChange || scfg.DisplayId.HasValue || scfg.TabletExtendedMode == true ||
+                                    !string.IsNullOrWhiteSpace(scfg.StreamPriority) || scfg.FpsPriorityFloor.HasValue)
+                                {
+                                    string prioLabel = streamPriority == "fps" ? $"帧率优先(>={fpsPriorityFloor}fps)" : "画质优先";
+                                    EmitLog($"流参数更新: 屏幕={_capture.GetActiveDisplay().Name}, 编码={wantedCodec.ToUpper()}, MaxW={maxWidth}, {targetFps}fps, {bitrateKbps / 1000.0:0.0}Mbps, 策略={prioLabel}");
                                 }
                             }
                             break;
@@ -1437,9 +1610,44 @@ public sealed class RemoteHostServer : IDisposable
                 }
             }, sessionToken);
 
+            // 9. Boot / Lock Screen Auto-Unlock Watcher (Personal authenticated sessions ONLY!)
+            // Automatically enters saved Windows PIN/Password whenever user connects to a locked PC (or after boot)
+            var autoUnlockTask = Task.Run(async () =>
+            {
+                if (isAssistSession || !grantedControl) return;
+                // Brief settle window (350ms) so first video frame renders & Winlogon desktop is ready
+                try { await Task.Delay(350, sessionToken).ConfigureAwait(false); } catch { return; }
+
+                while (!sessionToken.IsCancellationRequested)
+                {
+                    try
+                    {
+                        string? cred = !string.IsNullOrEmpty(sessionAutoUnlockPwd)
+                            ? sessionAutoUnlockPwd
+                            : (_settings.AutoUnlockEnabled ? _settings.GetAutoUnlockPassword() : null);
+
+                        if (!string.IsNullOrEmpty(cred))
+                        {
+                            var (_, _, unlockNotice) = await _autoUnlock.TryUnlockIfLockedAsync(
+                                _input, cred, isManualRetry: false, EmitLog, sessionToken).ConfigureAwait(false);
+                            if (!string.IsNullOrEmpty(unlockNotice) && !sessionToken.IsCancellationRequested)
+                            {
+                                EnqueueControl(PacketType.HostNotice, Encoding.UTF8.GetBytes(unlockNotice));
+                            }
+                        }
+                        else if (!DesktopSwitchHelper.IsCurrentlyOnSecureDesktop())
+                        {
+                            _autoUnlock.NotifyDesktopUnlocked();
+                        }
+                    }
+                    catch { }
+                    try { await Task.Delay(1200, sessionToken).ConfigureAwait(false); } catch { break; }
+                }
+            }, sessionToken);
+
             await Task.WhenAny(videoTask, receiveTask, writerTask, watchdogTask).ConfigureAwait(false);
             sessionLinked.Cancel();
-            try { await Task.WhenAll(videoTask, receiveTask, writerTask, watchdogTask, clipboardTask, cursorShapeTask).WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+            try { await Task.WhenAll(videoTask, receiveTask, writerTask, watchdogTask, clipboardTask, cursorShapeTask, autoUnlockTask).WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -1484,9 +1692,12 @@ public sealed class RemoteHostServer : IDisposable
     private IVideoEncoder CreateEncoderWithFallback(string codecPref, int w, int h, int fps, int bitrateKbps, int jpegQuality)
     {
         var sharedD3D = _capture.SharedD3DDevice;
+        uint gpuVendor = _capture.ActiveGpuVendorId; // 0x1002=AMD, 0x10DE=NVIDIA, 0x8086=Intel
+        bool isAmdDisplayGpu = gpuVendor == 0x1002 || gpuVendor == 0;
 
-        // 1. Direct Native AMD AMF (amfrt64.dll) Zero-Copy D3D11 VRAM -> unlocks 150-165+ FPS at 4K + true dynamic VBR!
-        if (codecPref is "hevc" or "h264" && NativeAmfVideoEncoder.IsAvailable())
+        // 1. Direct Native AMD AMF (amfrt64.dll) Zero-Copy D3D11 VRAM — ONLY when active display GPU is actually AMD!
+        //    (Prevents Ryzen iGPU / stale amfrt64.dll from hijacking NVIDIA RTX or Intel GPUs!)
+        if (codecPref is "hevc" or "h264" && isAmdDisplayGpu && NativeAmfVideoEncoder.IsAvailable())
         {
             if (codecPref == "hevc")
             {
@@ -1509,12 +1720,12 @@ public sealed class RemoteHostServer : IDisposable
             }
         }
 
-        // 2. Universal Hardware Media Foundation MFT (NVIDIA NVENC / Intel QSV / AMD fallback)
+        // 2. Universal Hardware Media Foundation MFT (Vendor-matched NVIDIA NVENC / Intel QSV / Win11 DX12 HW / AMD fallback)
         if (codecPref == "hevc")
         {
             try
             {
-                return new HardwareMfVideoEncoder(w, h, fps, bitrateKbps, useHevc: true, sharedD3D: sharedD3D);
+                return new HardwareMfVideoEncoder(w, h, fps, bitrateKbps, useHevc: true, sharedD3D: sharedD3D, preferredVendorId: gpuVendor);
             }
             catch (Exception ex)
             {
@@ -1526,7 +1737,7 @@ public sealed class RemoteHostServer : IDisposable
         {
             try
             {
-                return new HardwareMfVideoEncoder(w, h, fps, bitrateKbps, useHevc: false, sharedD3D: sharedD3D);
+                return new HardwareMfVideoEncoder(w, h, fps, bitrateKbps, useHevc: false, sharedD3D: sharedD3D, preferredVendorId: gpuVendor);
             }
             catch (Exception ex)
             {

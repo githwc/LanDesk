@@ -11,8 +11,8 @@ android {
         applicationId = "com.landesk.client"
         minSdk = 26
         targetSdk = 36
-        versionCode = 590
-        versionName = "5.9.0"
+        versionCode = 6300
+        versionName = "6.3.0"
     }
 
     buildTypes {

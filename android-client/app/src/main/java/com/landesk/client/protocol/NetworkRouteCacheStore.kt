@@ -100,6 +100,11 @@ class NetworkRouteCacheStore(context: Context? = null) {
         if (dev.isEmpty() || fp.isEmpty()) return null
         val key = keyFor(dev)
         val entry = memory[key] ?: loadFromPrefs(key)?.also { memory[key] = it } ?: return null
+        if (entry.tier == CachedRouteTier.CLOUD_RELAY) {
+            // Purge any legacy persisted CLOUD_RELAY entry so reconnects never get stuck on relay!
+            invalidate(dev)
+            return null
+        }
         if (entry.networkFingerprint != fp) return null
         if (!entry.isFresh(nowMs)) return null
         return entry
@@ -107,6 +112,10 @@ class NetworkRouteCacheStore(context: Context? = null) {
 
     fun record(entry: CachedRouteEntry) {
         if (entry.deviceId.isBlank() || entry.networkFingerprint.isBlank()) return
+        if (entry.tier == CachedRouteTier.CLOUD_RELAY) {
+            // Never cache fallback relay as a persistent fast-path
+            return
+        }
         val key = keyFor(entry.deviceId)
         memory[key] = entry
         try {

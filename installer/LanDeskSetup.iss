@@ -1,6 +1,6 @@
 ﻿; LanDesk 远程控制安装脚本 (Inno Setup 6 · UTF-8 with BOM · 系统后台服务版)
 #define MyAppName "LanDesk 远程控制"
-#define MyAppVersion "5.9.0"
+#define MyAppVersion "6.3.0"
 #define MyAppPublisher "LanDesk"
 #define MyAppExeName "LanDeskHost.exe"
 #define MyServiceName "LanDeskService"

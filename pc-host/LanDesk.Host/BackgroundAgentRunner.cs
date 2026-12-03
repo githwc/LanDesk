@@ -146,6 +146,8 @@ public sealed class BackgroundAgentRunner : IDisposable
             _settings.PreventSleep = fresh.PreventSleep;
             _settings.AllowClipboardSync = fresh.AllowClipboardSync;
             _settings.AllowAssist = fresh.AllowAssist;
+            _settings.AutoUnlockEnabled = fresh.AutoUnlockEnabled;
+            _settings.AutoUnlockPasswordProtected = fresh.AutoUnlockPasswordProtected;
             _settings.FileTransferDirectory = fresh.FileTransferDirectory;
             _settings.Relay = fresh.Relay;
 

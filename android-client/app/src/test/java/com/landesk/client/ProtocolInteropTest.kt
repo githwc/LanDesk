@@ -984,7 +984,7 @@ class ProtocolInteropTest {
             networkHandle = 1001L,
             interfaceName = "wlan0",
             lanIpv4 = "192.168.1.88",
-            globalIpv6s = listOf("2001:db8:abcd:1234:1111:2222:3333:4444"),
+            globalIpv6s = listOf("2001:db8:30:90d0:1111:2222:3333:4444"),
             vpnActive = false
         )
         // Privacy IPv6 suffix rotation on the SAME router must keep IDENTICAL /64 prefix fingerprint!
@@ -993,7 +993,7 @@ class ProtocolInteropTest {
             networkHandle = 1001L,
             interfaceName = "wlan0",
             lanIpv4 = "192.168.1.88",
-            globalIpv6s = listOf("2001:db8:abcd:1234:aaaa:bbbb:cccc:dddd"),
+            globalIpv6s = listOf("2001:db8:30:90d0:aaaa:bbbb:cccc:dddd"),
             vpnActive = false
         )
         assertEquals("IPv6 privacy suffix rotation on same router must preserve fingerprint", wifiHomeFp, wifiHomeRotatedSuffixFp)
@@ -1003,7 +1003,7 @@ class ProtocolInteropTest {
             networkHandle = 2002L,
             interfaceName = "rmnet_data1",
             lanIpv4 = null,
-            globalIpv6s = listOf("2001:db8:8900:5678::9"),
+            globalIpv6s = listOf("2001:db8:1234:5678::9"),
             vpnActive = false
         )
         assertNotEquals("Switching Wi-Fi -> 5G MUST produce a different fingerprint", wifiHomeFp, cellular5gFp)
@@ -1028,7 +1028,7 @@ class ProtocolInteropTest {
 
         // Switching to 5G or toggling VPN immediately invalidates cache -> fresh negotiation!
         assertNull("Switching to 5G MUST bypass Wi-Fi route cache!", store.lookup("DEV-DEMO-01", cellular5gFp, nowMs = now + 60_000L))
-        val vpnOnFp = NetworkRouteCacheStore.buildNetworkFingerprint("WIFI", 1001L, "wlan0", "192.168.1.88", listOf("2001:db8:abcd:1234::1"), vpnActive = true)
+        val vpnOnFp = NetworkRouteCacheStore.buildNetworkFingerprint("WIFI", 1001L, "wlan0", "192.168.1.88", listOf("2001:db8:30:90d0::1"), vpnActive = true)
         assertNull("Toggling VPN ON MUST bypass non-VPN route cache!", store.lookup("DEV-DEMO-01", vpnOnFp, nowMs = now + 60_000L))
         // Direct cache expires after 2h TTL
         assertNull("Expired route cache MUST miss", store.lookup("DEV-DEMO-01", wifiHomeFp, nowMs = now + CachedRouteEntry.DIRECT_CACHE_TTL_MS + 1L))
@@ -1150,5 +1150,218 @@ class ProtocolInteropTest {
         assertEquals(12, pool!!.channels.size)
         pool.closeAll()
         assertTrue("Selector must close cleanly", !pool.selector.isOpen)
+    }
+
+    @Test
+    fun v510Nio160ChannelZeroInterruptCloseAndRoamingStress() {
+        // Regression test for ClosedByInterruptException on winnerCh during 160-channel NIO punch handoff!
+        // Run 8 consecutive rapid 160-channel NIO punches and verify 8/8 open, blocking, bidirectional DATA transfer!
+        val loopback = java.net.InetAddress.getByName("127.0.0.1")
+        for (round in 1..8) {
+            val token = "v510-nio-stress-$round-${System.nanoTime()}"
+            val hostSock = java.net.DatagramSocket(java.net.InetSocketAddress(loopback, 0))
+            val hostEp = java.net.InetSocketAddress(loopback, hostSock.localPort)
+            val primaryClient = java.net.DatagramSocket(java.net.InetSocketAddress(loopback, 0))
+            val pool = UdpP2pPuncher.preOpenNioPool(count = 160)
+            assertNotNull("Round $round preOpenNioPool failed", pool)
+
+            val hostResultRef = java.util.concurrent.atomic.AtomicReference<UdpPunchResult?>(null)
+            val hostThread = Thread {
+                hostResultRef.set(
+                    UdpP2pPuncher.punch(
+                        candidates = listOf(UdpCandidateSocket(hostSock, isIpv6 = false)),
+                        peerEndpoints = listOf(java.net.InetSocketAddress(loopback, primaryClient.localPort)),
+                        sessionToken = token,
+                        isHost = true,
+                        options = UdpPunchOptions(
+                            localIsSymmetric = false,
+                            peerIsSymmetric = true,
+                            peerPortDelta = 12392,
+                            birthdaySprayCount = 120
+                        ),
+                        timeoutMs = 2000
+                    )
+                )
+            }.apply { isDaemon = true; start() }
+
+            val clientRes = UdpP2pPuncher.punch(
+                candidates = listOf(UdpCandidateSocket(primaryClient, isIpv6 = false)),
+                peerEndpoints = listOf(hostEp),
+                sessionToken = token,
+                isHost = false,
+                options = UdpPunchOptions(
+                    localIsSymmetric = true,
+                    peerIsSymmetric = false,
+                    localPortDelta = 12392,
+                    extraSymmetricSockets = 160,
+                    preOpenedNioPool = pool
+                ),
+                timeoutMs = 2500
+            )
+            hostThread.join(2500)
+            val hostRes = hostResultRef.get()
+            assertNotNull("Round $round client NIO punch must succeed", clientRes)
+            assertNotNull("Round $round host punch must succeed", hostRes)
+            assertFalse("Round $round winning socket MUST NOT be closed by ClosedByInterruptException!", clientRes!!.socket.isClosed)
+
+            val cTrans = UdpP2pTransport(clientRes.socket, clientRes.remote, token, isHost = false)
+            val hTrans = UdpP2pTransport(hostRes!!.socket, hostRes.remote, token, isHost = true)
+            try {
+                val payload = "HELLO_ROUND_$round".toByteArray(Charsets.UTF_8)
+                cTrans.outputStream.write(payload)
+                val rx = ByteArray(payload.size)
+                var got = 0
+                while (got < rx.size) {
+                    val n = hTrans.inputStream.read(rx, got, rx.size - got)
+                    assertTrue("Round $round host read failed", n > 0)
+                    got += n
+                }
+                assertEquals("HELLO_ROUND_$round", String(rx, Charsets.UTF_8))
+
+                val ack = "ACK_ROUND_$round".toByteArray(Charsets.UTF_8)
+                hTrans.outputStream.write(ack)
+                val crx = ByteArray(ack.size)
+                var cgot = 0
+                while (cgot < crx.size) {
+                    val n = cTrans.inputStream.read(crx, cgot, crx.size - cgot)
+                    assertTrue("Round $round client read failed", n > 0)
+                    cgot += n
+                }
+                assertEquals("ACK_ROUND_$round", String(crx, Charsets.UTF_8))
+            } finally {
+                cTrans.close()
+                hTrans.close()
+            }
+        }
+
+        // Verify NetworkRouteCacheStore NEVER caches CLOUD_RELAY (eliminates infinite self-extending relay lock!)
+        val cache = NetworkRouteCacheStore(null)
+        val fp = "WIFI|h=42|if=wlan0|v4=192.168.1.50|v6=|vpn=0"
+        cache.record(CachedRouteEntry("842-915-307", fp, CachedRouteTier.CLOUD_RELAY))
+        assertNull("CLOUD_RELAY must NEVER be cached as a fast-path route!", cache.lookup("842-915-307", fp))
+        cache.record(CachedRouteEntry("842-915-307", fp, CachedRouteTier.P2P_IPV4, localNatType = "symmetric", localPortDelta = 12392))
+        assertEquals(CachedRouteTier.P2P_IPV4, cache.lookup("842-915-307", fp)?.tier)
+    }
+
+    @Test
+    fun v600TouchKeymapRealVsyncGapShortcutRenameAndRelativeMouseFlag() {
+        // 1. TouchKeymapStore presets & JSON serialization roundtrip
+        val defaults = com.landesk.client.input.TouchKeymapStore.defaultProfiles()
+        assertEquals(3, defaults.size)
+        assertTrue(defaults.any { it.id == "fps_default" && it.controls.any { c -> c.type == com.landesk.client.input.TouchKeymapControlType.WASD_STICK } })
+        val json = com.landesk.client.input.TouchKeymapStore.serializeProfiles(defaults)
+        val restored = com.landesk.client.input.TouchKeymapStore.deserializeProfiles(json)
+        assertEquals(defaults.size, restored.size)
+        assertEquals(defaults[0].controls.size, restored[0].controls.size)
+        assertEquals(defaults[0].controls[0].label, restored[0].controls[0].label)
+
+        // 2. Honest distinct-VSync gap + legal 4K high-clock operating rate (never trips Qualcomm 4K C2 CodecException!)
+        val gap60 = com.landesk.client.stream.VideoDecoderEngine.computeMinDistinctVsyncGapNs(60)
+        val gap120 = com.landesk.client.stream.VideoDecoderEngine.computeMinDistinctVsyncGapNs(120)
+        assertTrue("60fps distinct VSync gap should be ~9.1ms, was $gap60", gap60 in 8_000_000L..10_500_000L)
+        assertTrue("120fps distinct VSync gap should be ~4.5ms, was $gap120", gap120 in 4_200_000L..5_500_000L)
+        assertEquals(120, com.landesk.client.stream.VideoDecoderEngine.computeSafeOperatingRate(3840, 2160, 120, 120))
+        assertEquals(120, com.landesk.client.stream.VideoDecoderEngine.computeSafeOperatingRate(3840, 2160, 120, 60))
+        assertEquals(120, com.landesk.client.stream.VideoDecoderEngine.computeSafeOperatingRate(3840, 2160, 60, 120))
+        assertEquals(240, com.landesk.client.stream.VideoDecoderEngine.computeSafeOperatingRate(1920, 1080, 120, 240))
+
+        // 2b. Moonlight/Parsec VSync timestamp pacing prevents burst frames (< 4.5ms apart) from clobbering same VSync!
+        val t0 = 1_000_000_000L
+        assertEquals(t0, com.landesk.client.stream.VideoDecoderEngine.computeNextPresentTimestampNs(t0, 0L, 120))
+        // Burst frame arriving 2ms after t0 MUST be paced onto next VSync (+6.5ms = 78% of 8.33ms), NOT t0+2ms!
+        val t1 = com.landesk.client.stream.VideoDecoderEngine.computeNextPresentTimestampNs(t0 + 2_000_000L, t0, 120)
+        assertTrue("Burst frame must land >= 6ms after previous VSync, got ${(t1 - t0) / 1_000_000.0}ms", (t1 - t0) in 6_000_000L..7_500_000L)
+        assertTrue("Paced burst must pass distinct-VSync threshold!", (t1 - t0) >= gap120)
+        // Normal frame arriving 12ms later has 0ms added latency!
+        val t2 = com.landesk.client.stream.VideoDecoderEngine.computeNextPresentTimestampNs(t1 + 12_000_000L, t1, 120)
+        assertEquals(t1 + 12_000_000L, t2)
+
+        // 3. CustomShortcutStore supports 8-char renamed labels + custom 2D icon keys
+        val custom = listOf(
+            com.landesk.client.input.CustomShortcutItem("r1", "一键快捷截图", com.landesk.client.input.CustomShortcutItem.MOD_WIN or com.landesk.client.input.CustomShortcutItem.MOD_SHIFT, 0x53, "", "camera")
+        )
+        val scJson = com.landesk.client.input.CustomShortcutStore.serializeItems(custom)
+        val scBack = com.landesk.client.input.CustomShortcutStore.deserializeItems(scJson)
+        assertEquals(1, scBack.size)
+        assertEquals("一键快捷截图", scBack[0].label)
+        assertEquals("camera", scBack[0].iconKey)
+
+        // 4. CursorShapeData relative-mouse bit flag (0x10) matches PC Host CursorShapeCapturer.CursorFlagRelativeMouse
+        assertEquals(0x10, ProtocolConstants.CURSOR_FLAG_RELATIVE_MOUSE)
+        val shape = CursorShapeData(visible = false, hotspotX = 0, hotspotY = 0, width = 0, height = 0, pngBytes = ByteArray(0), relativeMouseMode = true)
+        assertTrue(shape.relativeMouseMode)
+    }
+
+    @Test
+    fun v600StreamPerfLoggerCountersFormattingAndClipboardTrim() {
+        val logger = com.landesk.client.stream.StreamPerfLogger
+        logger.resetWindowCounters()
+        logger.setLatestRtt(3)
+        repeat(60) { i ->
+            logger.recordNetFrame(
+                payloadBytes = if (i == 0) 120_000 else 20_000,
+                isKeyframe = i == 0,
+                seqDropped = if (i == 10) 2 else 0,
+                rxGapMs = if (i == 10) 42L else 16L,
+                pcTsDeltaMs = 16L
+            )
+            logger.recordDecoderQueueSize(if (i == 10) 3 else 1)
+            logger.recordDecodeInput(waitMs = if (i == 10) 5L else 1L, timedOut = false)
+            logger.recordDecodeOutput(batchCount = 1, droppedOld = 0, presentedCount = 1, decodeLatencyUs = 4_500L)
+        }
+        repeat(120) { logger.recordDisplayVsync(8L, 120f) }
+        repeat(35) { logger.recordGlassCopy(1_600L, true) }
+        logger.recordAudioPacket()
+        logger.recordCursorShapePacket()
+
+        val snap = logger.consumeWindowSnapshot(1000L)
+        assertEquals(60, snap.rxFrames)
+        assertEquals(1, snap.rxKeyframes)
+        assertEquals(2, snap.rxSeqDrops)
+        assertEquals(120_000, snap.rxMaxFrameBytes)
+        assertEquals(42L, snap.rxGapMaxMs)
+        assertEquals(3, snap.rxQueueMax)
+        assertEquals(3, snap.rttMs)
+        assertEquals(60, snap.decInFrames)
+        assertEquals(60, snap.decOutFrames)
+        assertEquals(60, snap.decPresentedFrames)
+        assertEquals(120, snap.vsyncTicks)
+        assertEquals(120f, snap.panelHz, 0.1f)
+        assertEquals(35, snap.glassCopyOk)
+        assertEquals(1, snap.audioPackets)
+        assertEquals(1, snap.cursorPackets)
+
+        // Counters must reset atomically after consumeWindowSnapshot
+        val nextSnap = logger.consumeWindowSnapshot(1000L)
+        assertEquals(0, nextSnap.rxFrames)
+        assertEquals(0, nextSnap.decInFrames)
+        assertEquals(0, nextSnap.vsyncTicks)
+
+        val formatted = logger.formatWindowLines(
+            tsLabel = "19:05:00.000",
+            snap = snap,
+            resolutionLabel = "3840x2160",
+            codecLabel = "HEVC",
+            modeLabel = "极速直连",
+            targetBitrateMbps = 80f,
+            hudFps = 60f
+        )
+        assertEquals(3, formatted.size)
+        assertTrue(formatted[0].contains("NET rxFps=60.0"))
+        assertTrue(formatted[0].contains("3840x2160 HEVC 极速直连"))
+        assertTrue(formatted[0].contains("dropSeq=2"))
+        assertTrue(formatted[1].contains("DEC in=60.0 out=60.0 rend=60.0"))
+        assertTrue(formatted[1].contains("decLat=4.5/4.5ms"))
+        assertTrue(formatted[2].contains("panel=120Hz vsync=120.0"))
+        assertTrue(formatted[2].contains("glass=35.0(avg=1.6ms max=1.6ms fail=0)"))
+
+        // Clipboard trim must preserve the latest session header whenever it fits!
+        val fakeBig = "OLD\n".repeat(500) +
+            "==================== LANDESK PERF SESSION 2026-12-03 ====================\n" +
+            "DEVICE Xiaomi Test\n" +
+            "line\n".repeat(10)
+        val trimmed = com.landesk.client.ui.PerfLogDialog.trimForClipboard(fakeBig, maxChars = 250)
+        assertTrue(trimmed.startsWith("==================== LANDESK PERF SESSION"))
+        assertTrue(trimmed.contains("DEVICE Xiaomi Test"))
     }
 }

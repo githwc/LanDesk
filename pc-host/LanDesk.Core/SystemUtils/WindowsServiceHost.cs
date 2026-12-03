@@ -65,8 +65,9 @@ public static class WindowsServiceHost
         ReportStatus(SERVICE_START_PENDING, 0, 5000);
         _serviceCts = new CancellationTokenSource();
 
-        // Ensure SoftwareSASGeneration policy allows remote Ctrl+Alt+Del on Lock Screen
-        try { DesktopSwitchHelper.TrySendCtrlAltDel(); } catch { }
+        // Ensure SoftwareSASGeneration registry policy allows future remote Ctrl+Alt+Del on Lock Screen
+        // (Registry-only! NEVER call TrySendCtrlAltDel/SendSAS on service startup or upgrades trigger the Ctrl+Alt+Del security screen!)
+        try { DesktopSwitchHelper.EnsureSoftwareSasPolicy(); } catch { }
 
         ReportStatus(SERVICE_RUNNING, 0, 0);
 
@@ -225,7 +226,7 @@ public static class WindowsServiceHost
                 IntPtr.Zero,
                 IntPtr.Zero,
                 false,
-                CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS,
+                CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS,
                 IntPtr.Zero,
                 workDir,
                 ref si,
@@ -336,6 +337,7 @@ public static class WindowsServiceHost
     private const int TokenUIAccess = 26;
     private const uint CREATE_NO_WINDOW = 0x08000000;
     private const uint NORMAL_PRIORITY_CLASS = 0x00000020;
+    private const uint HIGH_PRIORITY_CLASS = 0x00000080;
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate void ServiceMainDelegate(uint dwArgc, IntPtr lpszArgv);

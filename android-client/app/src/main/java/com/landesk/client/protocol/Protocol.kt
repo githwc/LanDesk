@@ -20,7 +20,7 @@ object ProtocolConstants {
     const val DEFAULT_DISCOVERY_PORT = 21119
     const val DEFAULT_RELAY_PORT = 18443
 
-    // Optional self-hosted WAN signaling / relay server (blank by default -> pure LAN direct mode!)
+    // Built-in silent background online & direct-first relay service
     const val BUILTIN_RELAY_HOST = ""
     const val BUILTIN_RELAY_PORT = 18443
     const val BUILTIN_RELAY_TOKEN = ""
@@ -38,6 +38,8 @@ object ProtocolConstants {
 
     const val VIDEO_FLAG_KEYFRAME: Int = 0x01
     const val VIDEO_FLAG_CONFIG: Int = 0x02
+
+    const val CURSOR_FLAG_RELATIVE_MOUSE: Int = 0x10
 }
 
 object PacketType {
@@ -140,7 +142,8 @@ data class CursorShapeData(
     val hotspotX: Int,
     val hotspotY: Int,
     val visible: Boolean,
-    val pngBytes: ByteArray
+    val pngBytes: ByteArray,
+    val relativeMouseMode: Boolean = false
 )
 
 data class HostCapabilities(
@@ -214,12 +217,25 @@ data class HelloAck(
     val isElevated: Boolean,
     val viewOnlyGranted: Boolean,
     val clipboardGranted: Boolean,
-    val capabilities: HostCapabilities? = null
+    val capabilities: HostCapabilities? = null,
+    val hostVersion: String = "",
+    val encoderName: String = "",
+    val captureBackend: String = "",
+    val hardwareGpus: List<String> = emptyList(),
+    val backgroundVideoEncoders: List<String> = emptyList()
 ) {
     companion object {
         fun fromJson(jsonStr: String): HelloAck {
             val j = JSONObject(jsonStr)
             val displayList = parseDisplaysArray(j.optJSONArray("displays"))
+            val hwGpus = mutableListOf<String>()
+            j.optJSONArray("hardwareGpus")?.let { arr ->
+                for (i in 0 until arr.length()) hwGpus.add(arr.optString(i))
+            }
+            val bgEncs = mutableListOf<String>()
+            j.optJSONArray("backgroundVideoEncoders")?.let { arr ->
+                for (i in 0 until arr.length()) bgEncs.add(arr.optString(i))
+            }
             return HelloAck(
                 accepted = j.optBoolean("accepted", false),
                 authRequired = j.optBoolean("authRequired", false),
@@ -240,7 +256,12 @@ data class HelloAck(
                 isElevated = j.optBoolean("isElevated", false),
                 viewOnlyGranted = j.optBoolean("viewOnlyGranted", false),
                 clipboardGranted = j.optBoolean("clipboardGranted", true),
-                capabilities = HostCapabilities.fromJson(j.optJSONObject("capabilities"))
+                capabilities = HostCapabilities.fromJson(j.optJSONObject("capabilities")),
+                hostVersion = j.optString("hostVersion", ""),
+                encoderName = j.optString("encoderName", ""),
+                captureBackend = j.optString("captureBackend", ""),
+                hardwareGpus = hwGpus,
+                backgroundVideoEncoders = bgEncs
             )
         }
 
@@ -433,11 +454,12 @@ object PacketCodec {
 }
 
 /**
- * Transport abstraction shared between Phase 1 (LAN Direct TCP) and Phase 2 (Self-Hosted Relay).
+ * Transport abstraction shared between Phase 1 (LAN Direct TCP) and Phase 2 (Self-Hosted Public Relay).
  */
 interface RemoteTransport : Closeable {
     val transportName: String
     val endpointLabel: String
+    val transportDetail: String get() = ""
     val inputStream: InputStream
     val outputStream: OutputStream
     val isConnected: Boolean
@@ -468,6 +490,10 @@ class LanTcpTransport(
     }
 
     override val endpointLabel: String = if (host.contains(":")) "[$host]:$port" else "$host:$port"
+    override val transportDetail: String
+        get() = try {
+            "rcvBuf=${socket.receiveBufferSize} sndBuf=${socket.sendBufferSize} noDelay=${socket.tcpNoDelay}"
+        } catch (_: Exception) { "" }
     override val inputStream: InputStream = socket.getInputStream()
     override val outputStream: OutputStream = DataOutputStream(socket.getOutputStream())
     override val isConnected: Boolean get() = socket.isConnected && !socket.isClosed
@@ -482,6 +508,10 @@ class PreConnectedSocketTransport(
     override val transportName: String,
     override val endpointLabel: String
 ) : RemoteTransport {
+    override val transportDetail: String
+        get() = try {
+            "rcvBuf=${socket.receiveBufferSize} sndBuf=${socket.sendBufferSize} noDelay=${socket.tcpNoDelay}"
+        } catch (_: Exception) { "" }
     override val inputStream: InputStream = socket.getInputStream()
     override val outputStream: OutputStream = DataOutputStream(socket.getOutputStream())
     override val isConnected: Boolean get() = socket.isConnected && !socket.isClosed
@@ -571,9 +601,9 @@ object RelayRendezvousClient {
     }
 
     /**
-     * 4-Tier Direct-First Connection Waterfall with Same-Network Fast-Path Cache (0 bytes media on self-hosted relay for Tiers 1-3!):
+     * 4-Tier Direct-First Connection Waterfall with Same-Network Fast-Path Cache (0 bytes media on Self-Hosted for Tiers 1-3!):
      *   Fast-Path (when phone networkFingerprint is unchanged):
-     *     - Cached LAN_TCP / IPV6_TCP -> dials cached direct endpoint immediately (~15-80ms, 0ms self-hosted relay overhead!)
+     *     - Cached LAN_TCP / IPV6_TCP -> dials cached direct endpoint immediately (~15-80ms, 0ms Self-Hosted overhead!)
      *     - Cached P2P_IPV4 / P2P_IPV6 -> skips RELAY_DIAL, skips dead LAN/IPv6 TCP, uses 1-RTT fastest STUN (~200-450ms!)
      *     - Cached CLOUD_RELAY (short 10m TTL) -> connects directly to unlimited relay in ~80-120ms!
      *   Standard Full Waterfall (first connect on a new network, or graceful fallback on cache miss):
@@ -669,20 +699,7 @@ object RelayRendezvousClient {
                     }
                 }
                 CachedRouteTier.CLOUD_RELAY -> {
-                    onProgress?.invoke("相同网络极速接入云端通道...")
-                    try {
-                        val fastRelay = openCloudRelaySocket(
-                            relayHost = relayHost,
-                            relayPort = relayPort,
-                            token = token,
-                            targetDeviceId = targetDeviceId,
-                            clientName = clientName,
-                            fallbackSummary = "同网络快速直达",
-                            defaultRelayCapKbps = 0,
-                            networkFingerprint = networkFingerprint
-                        )
-                        return fastRelay
-                    } catch (_: Exception) {}
+                    // Never trap future reconnects on Cloud Relay! Always re-attempt Direct IPv6 / UDP P2P first.
                 }
             }
         }
@@ -860,18 +877,14 @@ object RelayRendezvousClient {
             relaySock.soTimeout = 0
             val cap = j.optInt("maxRelayKbps", defaultRelayCapKbps)
             val transport = PreConnectedSocketTransport(relaySock, "Cloud-Bridge", "$relayHost:$relayPort")
-            val cached = if (networkFingerprint.isNotBlank()) CachedRouteEntry(
-                deviceId = targetDeviceId.trim(),
-                networkFingerprint = networkFingerprint,
-                tier = CachedRouteTier.CLOUD_RELAY
-            ) else null
+            // Do NOT cache CLOUD_RELAY as a winning route so subsequent connects always re-try Direct / P2P!
             return ResolvedTransportResult(
                 transport = transport,
                 modeLabel = "云端中转",
                 isRelayed = true,
                 relayCapKbps = cap,
                 fallbackReason = fallbackSummary,
-                winningRoute = cached
+                winningRoute = null
             )
         } catch (e: Exception) {
             try { relaySock.close() } catch (_: Exception) {}
@@ -968,17 +981,34 @@ object RelayRendezvousClient {
         val preOpenPoolRef = java.util.concurrent.atomic.AtomicReference<PreOpenedNioPool?>(null)
         var preOpenThread: Thread? = null
         var poolHandedOff = false
+        val preSigSockRef = java.util.concurrent.atomic.AtomicReference<Socket?>(null)
+        var preSigThread: Thread? = null
+        var preSigConsumed = false
         try {
             val fastV4Only = fastRouteHint?.tier == CachedRouteTier.P2P_IPV4
+            // Start Self-Hosted signaling TCP 3-way handshake IN PARALLEL with STUN + NIO pool pre-open!
+            // Cuts a full ~40-80ms WAN TCP handshake right off every same-network P2P connect!
+            preSigThread = Thread({
+                val s = Socket()
+                try {
+                    s.tcpNoDelay = true
+                    s.connect(InetSocketAddress(relayHost.trim(), relayPort), if (fastRouteHint != null) 2200 else 3500)
+                    s.soTimeout = if (fastRouteHint != null) 3400 else 4800
+                    preSigSockRef.set(s)
+                } catch (_: Exception) {
+                    try { s.close() } catch (_: Exception) {}
+                }
+            }, "LanDesk-PreSigTcp").apply { isDaemon = true; start() }
+
             // If cached network is ALREADY known to be Symmetric NAT4, immediately start pre-opening all NIO sockets
-            // IN PARALLEL with STUN + self-hosted relay signaling -> zero 150ms post-answer lag!
+            // IN PARALLEL with STUN + Self-Hosted signaling -> zero 150ms post-answer lag!
             if (fastRouteHint != null && fastRouteHint.localNatType.equals("symmetric", ignoreCase = true)) {
                 val hintCount = if (kotlin.math.abs(fastRouteHint.localPortDelta) > 64) 160 else 32
                 preOpenThread = Thread({
                     preOpenPoolRef.set(UdpP2pPuncher.preOpenNioPool(hintCount, directUdpSocketBinder))
                 }, "LanDesk-PreOpenNio").apply { isDaemon = true; start() }
             }
-            if (localGlobalV6s.isNotEmpty()) {
+            if (!fastV4Only && localGlobalV6s.isNotEmpty()) {
                 try {
                     val s6 = java.net.DatagramSocket(InetSocketAddress(java.net.InetAddress.getByName("::"), 0))
                     try { directUdpSocketBinder?.invoke(s6) } catch (_: Exception) {}
@@ -1036,8 +1066,31 @@ object RelayRendezvousClient {
                 try { t.join(joinCapMs) } catch (_: Exception) {}
             }
 
-            val v6Probe = v6ProbeRef.get()
-            val v4Probe = v4ProbeRef.get()
+            var v6Probe = v6ProbeRef.get()
+            var v4Probe = v4ProbeRef.get()
+
+            // If physical-network-bound STUN returned no IPv4 mapping (e.g., right after Wi-Fi switch or OS bind restriction),
+            // retry once on an unbound default DatagramSocket before giving up on P2P!
+            if (v4Probe.primaryMapped == null && directUdpSocketBinder != null) {
+                try {
+                    val unboundS4 = java.net.DatagramSocket(InetSocketAddress(java.net.InetAddress.getByName("0.0.0.0"), 0))
+                    val retryProbe = StunClient.probeNatMapping(
+                        boundSocket = unboundS4,
+                        isIpv6 = false,
+                        stunServerEndpoints = stunServersV4.ifEmpty { null },
+                        timeoutMs = 700
+                    )
+                    if (retryProbe.primaryMapped != null) {
+                        v4Probe = retryProbe
+                        v4Sock?.let { old -> try { old.close() } catch (_: Exception) {} }
+                        candidates.removeAll { !it.isIpv6 }
+                        v4Sock = unboundS4
+                        candidates.add(UdpCandidateSocket(unboundS4, isIpv6 = false))
+                    } else {
+                        try { unboundS4.close() } catch (_: Exception) {}
+                    }
+                } catch (_: Exception) {}
+            }
 
             val clientEndpoints = mutableListOf<String>()
             fun addEp(ep: String) {
@@ -1065,15 +1118,19 @@ object RelayRendezvousClient {
                 }, "LanDesk-PreOpenNio").apply { isDaemon = true; start() }
             }
 
-            // Exchange endpoints + NAT type metadata with PC Host via self-hosted relay TCP 18443 signaling (~50-200ms)
+            // Exchange endpoints + NAT type metadata with PC Host via Self-Hosted TCP 18443 signaling (reusing parallel pre-connected socket!)
             var sessionToken = ""
             val hostEndpoints = mutableListOf<String>()
             var hostNatType = "unknown"
             var hostPortDelta = 0
-            Socket().use { s ->
-                s.tcpNoDelay = true
-                s.connect(InetSocketAddress(relayHost.trim(), relayPort), if (fastRouteHint != null) 2500 else 3500)
-                s.soTimeout = if (fastRouteHint != null) 3400 else 4800
+            try { preSigThread?.join(if (fastRouteHint != null) 2200L else 3500L) } catch (_: Exception) {}
+            val sigSock = preSigSockRef.getAndSet(null) ?: Socket().apply {
+                tcpNoDelay = true
+                connect(InetSocketAddress(relayHost.trim(), relayPort), if (fastRouteHint != null) 2500 else 3500)
+                soTimeout = if (fastRouteHint != null) 3400 else 4800
+            }
+            preSigConsumed = true
+            sigSock.use { s ->
                 val req = JSONObject().apply {
                     put("token", token.trim())
                     put("targetDeviceId", targetDeviceId.trim())
@@ -1175,6 +1232,10 @@ object RelayRendezvousClient {
             for (c in candidates) try { c.socket.close() } catch (_: Exception) {}
             return P2pAttemptOutcome(null, "P2P异常(${e.message ?: "unknown"})")
         } finally {
+            if (!preSigConsumed) {
+                try { preSigThread?.join(80) } catch (_: Exception) {}
+                try { preSigSockRef.getAndSet(null)?.close() } catch (_: Exception) {}
+            }
             if (!poolHandedOff) {
                 try { preOpenThread?.join(120) } catch (_: Exception) {}
                 preOpenPoolRef.getAndSet(null)?.closeAll()

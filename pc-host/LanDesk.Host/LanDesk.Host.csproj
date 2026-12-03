@@ -13,7 +13,7 @@
     <StartupObject>LanDesk.Host.Program</StartupObject>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
-    <Version>5.9.0</Version>
+    <Version>6.3.0</Version>
     <Product>LanDesk 远程控制</Product>
     <Company>LanDesk</Company>
   </PropertyGroup>

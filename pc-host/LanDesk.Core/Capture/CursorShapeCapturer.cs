@@ -10,7 +10,7 @@ namespace LanDesk.Core.Capture;
 
 /// <summary>
 /// Captures the exact live Windows mouse cursor image — including 32-bit custom anime/color cursors,
-/// multi-frame animated .ani cursors (e.g. multi-frame animated .ani cursor themes), and monochrome XOR
+/// multi-frame animated .ani cursors (e.g. Castorice_by BLZ 12-frame .ani sets!), and monochrome XOR
 /// I-beams/crosshairs — using BOTH:
 ///   1) Private LoadImageW(.ani/.cur) handles mapped from HKCU\Control Panel\Cursors matching live shared
 ///      system cursor handles (100% immune to cross-process/UIPI shared-handle animation stripping!)
@@ -38,9 +38,13 @@ public sealed class CursorShapeCapturer : IDisposable
     private long _lastAniTickMs;
     private ulong _lastSentHash;
     private bool _lastVisible;
+    private bool _lastRelativeMouse;
     private int _lastHotX = -1;
     private int _lastHotY = -1;
     private bool _hasSentOnce;
+
+    public const byte CursorFormatPng = 0x01;
+    public const byte CursorFlagRelativeMouse = 0x10;
 
     public CursorShapeCapturer()
     {
@@ -56,9 +60,45 @@ public sealed class CursorShapeCapturer : IDisposable
         _lastAniTickMs = 0;
         _lastSentHash = 0;
         _lastVisible = false;
+        _lastRelativeMouse = false;
         _lastHotX = -1;
         _lastHotY = -1;
         _hasSentOnce = false;
+    }
+
+    /// <summary>
+    /// Detects whether a fullscreen/borderless 3D game has captured the mouse for camera look
+    /// (cursor hidden by game OR cursor tightly confined via ClipCursor to a small lock box),
+    /// vs showing a free cursor in an in-game inventory / warehouse / menu!
+    /// </summary>
+    public static bool ComputeRelativeMouseState(bool cursorVisible, int clipWidth, int clipHeight, int screenWidth, int screenHeight)
+    {
+        if (!cursorVisible) return true;
+        if (clipWidth > 0 && clipHeight > 0 && screenWidth > 0 && screenHeight > 0)
+        {
+            // Tightly confined center/lock box (e.g. 1x1 to 120x120 in Unity/Unreal/Source/FPS games)
+            if (clipWidth <= 120 && clipHeight <= 120 && (clipWidth < screenWidth / 3 || clipHeight < screenHeight / 3))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool DetectGameRelativeMouse(bool cursorVisible)
+    {
+        if (!cursorVisible) return true;
+        try
+        {
+            if (GetClipCursor(out var clip))
+            {
+                int cw = clip.Right - clip.Left;
+                int ch = clip.Bottom - clip.Top;
+                int sw = Math.Max(640, GetSystemMetrics(0)); // SM_CXSCREEN
+                int sh = Math.Max(480, GetSystemMetrics(1)); // SM_CYSCREEN
+                return ComputeRelativeMouseState(cursorVisible, cw, ch, sw, sh);
+            }
+        }
+        catch { }
+        return false;
     }
 
     private static readonly (string regName, int idc)[] SystemCursorPairs =
@@ -175,16 +215,18 @@ public sealed class CursorShapeCapturer : IDisposable
 
         var ci = new CURSORINFO { cbSize = Marshal.SizeOf<CURSORINFO>() };
         bool visible = GetCursorInfo(ref ci) && (ci.flags & CURSOR_SHOWING) != 0 && ci.hCursor != IntPtr.Zero;
+        bool gameRelative = DetectGameRelativeMouse(visible);
 
         if (!visible)
         {
-            if (!_hasSentOnce || _lastVisible || forceSend)
+            if (!_hasSentOnce || _lastVisible || gameRelative != _lastRelativeMouse || forceSend)
             {
                 _hasSentOnce = true;
                 _lastVisible = false;
+                _lastRelativeMouse = gameRelative;
                 _lastSentHash = 0;
                 _lastHandle = IntPtr.Zero;
-                return BuildHeaderOnly(0, 0, 0, 0, visible: false);
+                return BuildHeaderOnly(0, 0, 0, 0, visible: false, relativeMouse: gameRelative);
             }
             return null;
         }
@@ -209,17 +251,18 @@ public sealed class CursorShapeCapturer : IDisposable
 
         if (_frameCache.TryGetValue((renderHandle, _aniStep), out var cached))
         {
-            if (!forceSend && _hasSentOnce && _lastVisible && cached.hash == _lastSentHash &&
-                cached.hotX == _lastHotX && cached.hotY == _lastHotY)
+            if (!forceSend && _hasSentOnce && _lastVisible && gameRelative == _lastRelativeMouse &&
+                cached.hash == _lastSentHash && cached.hotX == _lastHotX && cached.hotY == _lastHotY)
             {
                 return null;
             }
             _hasSentOnce = true;
             _lastVisible = true;
+            _lastRelativeMouse = gameRelative;
             _lastSentHash = cached.hash;
             _lastHotX = cached.hotX;
             _lastHotY = cached.hotY;
-            return cached.payload;
+            return WithRelativeFlag(cached.payload, gameRelative);
         }
 
         var rendered = RenderCursorHandle(renderHandle, _aniStep);
@@ -229,17 +272,18 @@ public sealed class CursorShapeCapturer : IDisposable
             _aniStep = 0;
             if (_frameCache.TryGetValue((renderHandle, 0), out var frame0))
             {
-                if (!forceSend && _hasSentOnce && _lastVisible && frame0.hash == _lastSentHash &&
-                    frame0.hotX == _lastHotX && frame0.hotY == _lastHotY)
+                if (!forceSend && _hasSentOnce && _lastVisible && gameRelative == _lastRelativeMouse &&
+                    frame0.hash == _lastSentHash && frame0.hotX == _lastHotX && frame0.hotY == _lastHotY)
                 {
                     return null;
                 }
                 _hasSentOnce = true;
                 _lastVisible = true;
+                _lastRelativeMouse = gameRelative;
                 _lastSentHash = frame0.hash;
                 _lastHotX = frame0.hotX;
                 _lastHotY = frame0.hotY;
-                return frame0.payload;
+                return WithRelativeFlag(frame0.payload, gameRelative);
             }
             rendered = RenderCursorHandle(renderHandle, 0);
         }
@@ -260,18 +304,19 @@ public sealed class CursorShapeCapturer : IDisposable
         var entry = rendered.Value;
         _frameCache[(renderHandle, _aniStep)] = (entry.Payload, entry.Hash, entry.HotX, entry.HotY);
 
-        if (!forceSend && _hasSentOnce && _lastVisible && entry.Hash == _lastSentHash &&
-            entry.HotX == _lastHotX && entry.HotY == _lastHotY)
+        if (!forceSend && _hasSentOnce && _lastVisible && gameRelative == _lastRelativeMouse &&
+            entry.Hash == _lastSentHash && entry.HotX == _lastHotX && entry.HotY == _lastHotY)
         {
             return null;
         }
 
         _hasSentOnce = true;
         _lastVisible = true;
+        _lastRelativeMouse = gameRelative;
         _lastSentHash = entry.Hash;
         _lastHotX = entry.HotX;
         _lastHotY = entry.HotY;
-        return entry.Payload;
+        return WithRelativeFlag(entry.Payload, gameRelative);
     }
 
     public readonly record struct GpuCursorSnapshot(
@@ -752,7 +797,16 @@ public sealed class CursorShapeCapturer : IDisposable
         _bgraCache.Clear();
     }
 
-    private static byte[] BuildHeaderOnly(int w, int h, int hotX, int hotY, bool visible)
+    private static byte[] WithRelativeFlag(byte[] basePayload, bool relativeMouse)
+    {
+        byte expectedFmt = (byte)(CursorFormatPng | (relativeMouse ? CursorFlagRelativeMouse : 0));
+        if (basePayload.Length >= 10 && basePayload[9] == expectedFmt) return basePayload;
+        var clone = (byte[])basePayload.Clone();
+        if (clone.Length >= 10) clone[9] = expectedFmt;
+        return clone;
+    }
+
+    private static byte[] BuildHeaderOnly(int w, int h, int hotX, int hotY, bool visible, bool relativeMouse = false)
     {
         var payload = new byte[10];
         BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(0, 2), (ushort)w);
@@ -760,7 +814,7 @@ public sealed class CursorShapeCapturer : IDisposable
         BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(4, 2), (ushort)hotX);
         BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(6, 2), (ushort)hotY);
         payload[8] = (byte)(visible ? 1 : 0);
-        payload[9] = 1;
+        payload[9] = (byte)(CursorFormatPng | (relativeMouse ? CursorFlagRelativeMouse : 0));
         return payload;
     }
 
@@ -772,6 +826,9 @@ public sealed class CursorShapeCapturer : IDisposable
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left, Top, Right, Bottom; }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct CURSORINFO
@@ -805,6 +862,7 @@ public sealed class CursorShapeCapturer : IDisposable
     }
 
     [DllImport("user32.dll")] private static extern bool GetCursorInfo(ref CURSORINFO pci);
+    [DllImport("user32.dll")] private static extern bool GetClipCursor(out RECT lpRect);
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int nIndex);
     [DllImport("user32.dll", EntryPoint = "LoadCursorW")] private static extern IntPtr LoadCursorById(IntPtr hInstance, IntPtr lpCursorName);
     [DllImport("user32.dll", EntryPoint = "LoadImageW", CharSet = CharSet.Unicode)] private static extern IntPtr LoadImageW(IntPtr hInst, string lpszName, uint uType, int cxDesired, int cyDesired, uint fuLoad);

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path name="perf_logs_cache" path="perf_logs/" />
+    <cache-path name="ota_updates_cache" path="ota_updates/" />
+    <external-files-path name="perf_logs_ext" path="." />
+    <files-path name="perf_logs_int" path="." />
+</paths>

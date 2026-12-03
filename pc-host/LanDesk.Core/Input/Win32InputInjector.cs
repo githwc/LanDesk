@@ -366,6 +366,137 @@ public sealed class Win32InputInjector : IDisposable
         Enqueue(ReleaseAllPressedInline);
     }
 
+    /// <summary>
+    /// Safely dismisses the Windows 10/11 Lock Screen curtain and enters a Windows Hello PIN / login password
+    /// directly on the Winlogon input desktop using real VK + hardware scan codes (100% compatible with PIN boxes!).
+    /// Never types if the active desktop is NOT the Windows Lock Screen (e.g. already unlocked or UAC consent.exe).
+    /// </summary>
+    public Task<bool> TryTypeLockScreenPasswordAsync(string credential, CancellationToken ct = default)
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (string.IsNullOrEmpty(credential) || _disposed)
+        {
+            tcs.TrySetResult(false);
+            return tcs.Task;
+        }
+
+        Enqueue(() =>
+        {
+            try
+            {
+                if (ct.IsCancellationRequested || !DesktopSwitchHelper.IsWindowsLockScreenActive())
+                {
+                    tcs.TrySetResult(false);
+                    return;
+                }
+
+                DesktopSwitchHelper.EnsureThreadOnInputDesktop(out _, out _);
+                ReleaseAllPressedInline();
+                PowerControlHelper.WakeDisplay();
+
+                // 1. Nudge mouse & tap Space to lift Windows 10/11 LockApp wallpaper curtain and focus PIN/Password box
+                SendMouseRelative(2, 0);
+                Thread.Sleep(50);
+                TapVk(0x20); // VK_SPACE
+                Thread.Sleep(520);
+
+                if (ct.IsCancellationRequested || !DesktopSwitchHelper.IsWindowsLockScreenActive())
+                {
+                    tcs.TrySetResult(!DesktopSwitchHelper.IsCurrentlyOnSecureDesktop());
+                    return;
+                }
+
+                DesktopSwitchHelper.EnsureThreadOnInputDesktop(out _, out _);
+
+                // 2. Clear any accidental stray characters in the login field
+                SendCombo(0x11, 0x41); // Ctrl+A
+                Thread.Sleep(35);
+                TapVk(0x08);           // Backspace
+                Thread.Sleep(60);
+
+                // 3. Inject each character with real VK+ScanCode (works on BOTH Windows Hello PIN & standard passwords!)
+                foreach (char ch in credential)
+                {
+                    if (ct.IsCancellationRequested) break;
+                    if (!DesktopSwitchHelper.IsWindowsLockScreenActive())
+                    {
+                        // Windows Hello PIN auto-unlocked as soon as final digit arrived!
+                        tcs.TrySetResult(true);
+                        return;
+                    }
+                    TypeCredentialChar(ch);
+                    Thread.Sleep(28);
+                }
+
+                Thread.Sleep(90);
+
+                // 4. Only tap Enter if we are STILL on the Lock Screen (PIN auto-submits; password needs Enter!)
+                if (!ct.IsCancellationRequested && DesktopSwitchHelper.IsWindowsLockScreenActive())
+                {
+                    TapVk(0x0D); // VK_RETURN
+                }
+
+                // 5. Wait briefly up to 2.2s to verify Windows transitioned back to User "Default" desktop!
+                for (int i = 0; i < 18 && !ct.IsCancellationRequested; i++)
+                {
+                    Thread.Sleep(120);
+                    if (!DesktopSwitchHelper.IsCurrentlyOnSecureDesktop())
+                    {
+                        tcs.TrySetResult(true);
+                        return;
+                    }
+                }
+                tcs.TrySetResult(!DesktopSwitchHelper.IsCurrentlyOnSecureDesktop());
+            }
+            catch
+            {
+                tcs.TrySetResult(false);
+            }
+        });
+
+        return tcs.Task;
+    }
+
+    private void TypeCredentialChar(char ch)
+    {
+        if (ch >= 0x20 && ch <= 0x7E)
+        {
+            short vkScan = VkKeyScanW(ch);
+            if (vkScan != -1)
+            {
+                ushort vk = (ushort)(vkScan & 0xFF);
+                byte shiftState = (byte)((vkScan >> 8) & 0xFF);
+                bool needShift = (shiftState & 1) != 0;
+                bool needCtrl = (shiftState & 2) != 0;
+                bool needAlt = (shiftState & 4) != 0;
+
+                if (needShift) SendKey(0x10, true);
+                if (needCtrl) SendKey(0x11, true);
+                if (needAlt) SendKey(0x12, true);
+                SendKey(vk, true);
+                Thread.Sleep(12);
+                SendKey(vk, false);
+                if (needAlt) SendKey(0x12, false);
+                if (needCtrl) SendKey(0x11, false);
+                if (needShift) SendKey(0x10, false);
+                return;
+            }
+        }
+
+        // Fallback for non-ASCII / special Unicode characters
+        var down = new INPUT
+        {
+            type = INPUT_KEYBOARD,
+            u = new InputUnion { ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE } }
+        };
+        var up = new INPUT
+        {
+            type = INPUT_KEYBOARD,
+            u = new InputUnion { ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } }
+        };
+        SendInputChecked(new[] { down, up });
+    }
+
     private void ReleaseAllPressedInline()
     {
         if (_leftHeld) SendMouseButton(MouseButtonCode.Left, false);
@@ -599,6 +730,9 @@ public sealed class Win32InputInjector : IDisposable
 
     [DllImport("user32.dll")]
     private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern short VkKeyScanW(char ch);
 
     [DllImport("user32.dll")]
     private static extern bool LockWorkStation();

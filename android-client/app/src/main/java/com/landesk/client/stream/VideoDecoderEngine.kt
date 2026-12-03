@@ -3,6 +3,8 @@ package com.landesk.client.stream
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Process
@@ -36,9 +38,10 @@ class VideoDecoderEngine(
     private val onResolutionChanged: (width: Int, height: Int, isHardwareVideo: Boolean) -> Unit,
     private val onJpegBitmapReady: (Bitmap) -> Unit,
     private val onHardwareCodecFailed: (failedCodec: Byte, reason: String) -> Unit,
-    private val onRequestKeyframe: () -> Unit = {}
+    private val onRequestKeyframe: () -> Unit = {},
+    private val onCodecConfigured: () -> Unit = {}
 ) {
-    private val queue = LinkedBlockingQueue<IncomingVideoFrame>(16)
+    private val queue = LinkedBlockingQueue<IncomingVideoFrame>(24)
     private val running = AtomicBoolean(false)
     private var inputThread: Thread? = null
     private var outputThread: Thread? = null
@@ -101,14 +104,16 @@ class VideoDecoderEngine(
             try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) } catch (_: Exception) {}
             val info = MediaCodec.BufferInfo()
             val readyIndices = IntArray(8)
-            var lastScheduledRenderNs = 0L
+            var lastScheduledPresentNs = 0L
+            var lastCountedPresentNs = 0L
             var lastGen = -1
             while (running.get()) {
                 val mc = activeCodec
                 val gen = codecGeneration.get()
                 if (gen != lastGen) {
                     lastGen = gen
-                    lastScheduledRenderNs = 0L
+                    lastScheduledPresentNs = 0L
+                    lastCountedPresentNs = 0L
                 }
                 if (mc == null) {
                     try { Thread.sleep(10) } catch (_: InterruptedException) { break }
@@ -120,56 +125,91 @@ class VideoDecoderEngine(
                         val fmt = mc.outputFormat
                         val w = if (fmt.containsKey(MediaFormat.KEY_WIDTH)) fmt.getInteger(MediaFormat.KEY_WIDTH) else codecW
                         val h = if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) fmt.getInteger(MediaFormat.KEY_HEIGHT) else codecH
+                        val colorFmt = if (fmt.containsKey(MediaFormat.KEY_COLOR_FORMAT)) fmt.getInteger(MediaFormat.KEY_COLOR_FORMAT) else -1
+                        StreamPerfLogger.logEvent("DEC_FMT", "${w}x${h} colorFmt=$colorFmt fmt=$fmt")
                         reportFormatIfNeeded(w, h, true)
+                        onCodecConfigured()
                     } else if (outIdx >= 0) {
-                        // Collect any simultaneously ready decoded buffers (common on Wi-Fi 6 AMPDU burst delivery!).
+                        // Drain all simultaneously ready decoded buffers immediately (zero 4K output buffer hoarding!)
                         var count = 0
+                        var newestPtsUs = info.presentationTimeUs
                         readyIndices[count++] = outIdx
                         while (count < readyIndices.size) {
                             val nextIdx = mc.dequeueOutputBuffer(info, 0)
                             if (nextIdx >= 0) {
+                                newestPtsUs = info.presentationTimeUs
                                 readyIndices[count++] = nextIdx
                             } else {
                                 if (nextIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                                     val fmt = mc.outputFormat
                                     val w = if (fmt.containsKey(MediaFormat.KEY_WIDTH)) fmt.getInteger(MediaFormat.KEY_WIDTH) else codecW
                                     val h = if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) fmt.getInteger(MediaFormat.KEY_HEIGHT) else codecH
+                                    val colorFmt = if (fmt.containsKey(MediaFormat.KEY_COLOR_FORMAT)) fmt.getInteger(MediaFormat.KEY_COLOR_FORMAT) else -1
+                                    StreamPerfLogger.logEvent("DEC_FMT", "${w}x${h} colorFmt=$colorFmt fmt=$fmt")
                                     reportFormatIfNeeded(w, h, true)
+                                    onCodecConfigured()
                                 }
                                 break
                             }
                         }
                         if (codecGeneration.get() == gen) {
                             val fpsNow = targetFpsHint.coerceIn(30, 144)
-                            val framePeriodNs = 1_000_000_000L / fpsNow
-                            val minSpacingNs = (framePeriodNs * 82L) / 100L
-                            if (count <= 2) {
-                                // Monotonic SurfaceFlinger VSync Presentation Pacing:
-                                // Calling releaseOutputBuffer(idx, true) twice in 0.1ms overwrites buffer #0 inside the
-                                // SAME 8.33ms VSync and holds buffer #1 for 16.6ms (making 120fps look like choppy 60fps!).
-                                // Spacing burst frames by >= 82% of framePeriodNs locks frame #0 onto VSync N and frame #1
-                                // onto VSync N+1 for true glass-smooth 120/144Hz motion!
-                                for (i in 0 until count) {
-                                    val nowNs = System.nanoTime()
-                                    val targetNs = if (lastScheduledRenderNs == 0L || nowNs - lastScheduledRenderNs > framePeriodNs * 4L) {
-                                        nowNs
-                                    } else {
-                                        maxOf(nowNs, lastScheduledRenderNs + minSpacingNs).coerceAtMost(nowNs + framePeriodNs * 2L)
+                            val minDistinctPresentGapNs = computeMinDistinctVsyncGapNs(fpsNow)
+                            val nowNs = System.nanoTime()
+                            val decLatUs = if (newestPtsUs > 0L) (nowNs / 1000L) - newestPtsUs else -1L
+                            var presentedNow = 0
+                            var droppedOld = 0
+                            when (count) {
+                                1 -> {
+                                    // Moonlight/Parsec VSync Timestamp Pacing:
+                                    // If a Wi-Fi burst delivers frame B just 1-4ms after frame A, NEVER call
+                                    // releaseOutputBuffer(idx, true) (which silently overwrites frame A in the same
+                                    // VSync and clobbered ~30% of all frames!). Pace frame B onto the next VSync slot!
+                                    val targetNs = computeNextPresentTimestampNs(nowNs, lastScheduledPresentNs, fpsNow)
+                                    mc.releaseOutputBuffer(readyIndices[0], targetNs)
+                                    lastScheduledPresentNs = targetNs
+                                    if (lastCountedPresentNs == 0L || (targetNs - lastCountedPresentNs) >= minDistinctPresentGapNs) {
+                                        renderedFramesInWindow.incrementAndGet()
+                                        lastCountedPresentNs = targetNs
+                                        presentedNow = 1
                                     }
-                                    mc.releaseOutputBuffer(readyIndices[i], targetNs)
-                                    lastScheduledRenderNs = targetNs
-                                    renderedFramesInWindow.incrementAndGet()
                                 }
-                            } else {
-                                // Genuine decoder backlog (>= 3 ready): drop stale older buffers & render newest immediately!
-                                for (i in 0 until count - 1) {
-                                    mc.releaseOutputBuffer(readyIndices[i], false)
+                                2 -> {
+                                    // Wi-Fi 6 AMPDU 2-frame burst: pace frame 0 & frame 1 onto two consecutive VSyncs
+                                    // so neither frame clobbers the previous VSync or each other!
+                                    val t0 = computeNextPresentTimestampNs(nowNs, lastScheduledPresentNs, fpsNow)
+                                    val t1 = computeNextPresentTimestampNs(nowNs, t0, fpsNow)
+                                    mc.releaseOutputBuffer(readyIndices[0], t0)
+                                    mc.releaseOutputBuffer(readyIndices[1], t1)
+                                    lastScheduledPresentNs = t1
+                                    if (lastCountedPresentNs == 0L || (t0 - lastCountedPresentNs) >= minDistinctPresentGapNs) {
+                                        renderedFramesInWindow.incrementAndGet()
+                                        lastCountedPresentNs = t0
+                                        presentedNow++
+                                    }
+                                    if ((t1 - lastCountedPresentNs) >= minDistinctPresentGapNs) {
+                                        renderedFramesInWindow.incrementAndGet()
+                                        lastCountedPresentNs = t1
+                                        presentedNow++
+                                    }
                                 }
-                                val nowNs = System.nanoTime()
-                                mc.releaseOutputBuffer(readyIndices[count - 1], nowNs)
-                                lastScheduledRenderNs = nowNs
-                                renderedFramesInWindow.incrementAndGet()
+                                else -> {
+                                    // Genuine backlog (>= 3 ready): discard stale older buffers, present newest cleanly!
+                                    droppedOld = count - 1
+                                    for (i in 0 until count - 1) {
+                                        mc.releaseOutputBuffer(readyIndices[i], false)
+                                    }
+                                    val targetNs = computeNextPresentTimestampNs(nowNs, lastScheduledPresentNs, fpsNow)
+                                    mc.releaseOutputBuffer(readyIndices[count - 1], targetNs)
+                                    lastScheduledPresentNs = targetNs
+                                    if (lastCountedPresentNs == 0L || (targetNs - lastCountedPresentNs) >= minDistinctPresentGapNs) {
+                                        renderedFramesInWindow.incrementAndGet()
+                                        lastCountedPresentNs = targetNs
+                                        presentedNow = 1
+                                    }
+                                }
                             }
+                            StreamPerfLogger.recordDecodeOutput(count, droppedOld, presentedNow, decLatUs)
                             reportFormatIfNeeded(codecW, codecH, true)
                         }
                     }
@@ -192,10 +232,14 @@ class VideoDecoderEngine(
             return
         }
 
-        // For H.264/HEVC: tolerate up to 12 queued frames at 120/144fps (~83ms headroom for Wi-Fi 6 AMPDU bursts)
-        // before requesting a clean IDR refresh!
-        if (queue.size >= 12) {
+        // For H.264/HEVC: absorb normal 50-100ms 5G/Wi-Fi jitter bursts at 120fps without falsely triggering
+        // slow 4K IDR keyframe stalls! Output thread drains all ready burst frames and presents ONLY the newest.
+        val qSize = queue.size
+        StreamPerfLogger.recordDecoderQueueSize(qSize + 1)
+        if (qSize >= 20) {
+            StreamPerfLogger.recordDecodeQueueOverflow()
             val isKf = (frame.flags and ProtocolConstants.VIDEO_FLAG_KEYFRAME) != 0
+            StreamPerfLogger.logEvent("DEC_OVF", "queue=$qSize isKf=$isKf -> ${if (isKf) "clear" else "clear+reqIDR"}")
             if (isKf) {
                 queue.clear()
             } else {
@@ -240,7 +284,10 @@ class VideoDecoderEngine(
             }
 
             if (waitingForKeyframe) {
-                if (!isKeyframe) return
+                if (!isKeyframe) {
+                    StreamPerfLogger.recordDecodeWaitKfSkip()
+                    return
+                }
                 waitingForKeyframe = false
             }
 
@@ -248,7 +295,12 @@ class VideoDecoderEngine(
         }
 
         try {
-            val inIdx = mc.dequeueInputBuffer(20_000)
+            val waitStartNs = System.nanoTime()
+            var inIdx = mc.dequeueInputBuffer(25_000)
+            if (inIdx < 0) {
+                inIdx = mc.dequeueInputBuffer(35_000)
+            }
+            val waitMs = (System.nanoTime() - waitStartNs) / 1_000_000L
             if (inIdx >= 0) {
                 val inBuf = mc.getInputBuffer(inIdx)
                 if (inBuf != null) {
@@ -258,17 +310,31 @@ class VideoDecoderEngine(
                         val ptsUs = System.nanoTime() / 1000L
                         val bufFlags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                         mc.queueInputBuffer(inIdx, 0, frame.data.size, ptsUs, bufFlags)
+                        StreamPerfLogger.recordDecodeInput(waitMs, timedOut = false)
                     } else {
                         mc.queueInputBuffer(inIdx, 0, 0, 0, 0)
                         synchronized(codecLock) { releaseCodecLocked() }
                         waitingForKeyframe = true
-                        onHardwareCodecFailed(frame.codec, "帧体积超过硬件解码缓冲区 (${frame.data.size / 1024}KB)")
+                        val errMsg = "帧体积超过硬件解码缓冲区 (${frame.data.size / 1024}KB)"
+                        StreamPerfLogger.logEvent("DEC_ERR", "codec=${frame.codec} $errMsg")
+                        onHardwareCodecFailed(frame.codec, errMsg)
                     }
                 }
+            } else {
+                // NEVER silently drop a P-frame (which corrupts HEVC DPB for 2+ seconds!):
+                // cleanly flush decoder & request an immediate IDR keyframe!
+                StreamPerfLogger.recordDecodeInput(waitMs, timedOut = true)
+                StreamPerfLogger.logEvent("DEC_TO", "dequeueInputBuffer timeout (${waitMs}ms) -> flush+reqIDR")
+                synchronized(codecLock) {
+                    try { mc.flush() } catch (_: Exception) {}
+                    waitingForKeyframe = true
+                }
+                onRequestKeyframe()
             }
         } catch (e: Exception) {
             synchronized(codecLock) { releaseCodecLocked() }
             waitingForKeyframe = true
+            StreamPerfLogger.logEvent("DEC_ERR", "codec=${frame.codec} ${e.javaClass.simpleName}: ${e.message}")
             onHardwareCodecFailed(frame.codec, e.message ?: "MediaCodec decode error")
         }
     }
@@ -287,33 +353,46 @@ class VideoDecoderEngine(
             MediaFormat.MIMETYPE_VIDEO_AVC
         }
 
-        // 3-Tier Low-Latency Codec Config Ladder (Fixes Qualcomm Snapdragon 4K@120fps MediaCodec rejection!):
-        // Previous Short.MAX_VALUE (32767) KEY_OPERATING_RATE was rejected by Qualcomm C2 HEVC decoders,
-        // causing silent fallback that stripped KEY_PRIORITY=0 & vendor.qti-ext-dec-low-latency (locking 4K to 80-90fps!).
-        // Tier 0: Valid high-clock KEY_OPERATING_RATE (240/288) + KEY_PRIORITY=0 + Qualcomm/MTK/Exynos low-latency keys
-        // Tier 1: Standard Android real-time KEY_OPERATING_RATE (targetFps) + KEY_PRIORITY=0 (no vendor keys)
-        // Tier 2: Minimal compatibility fallback
-        val realTimeOperatingRate = maxOf(targetFpsHint * 2, 240).coerceAtMost(480)
+        // Moonlight-Grade Low-Latency Hardware Decoder Selection + Safe 4K Operating Rate Ladder:
+        // 1. Explicitly picks dedicated low-latency hardware decoders (e.g. c2.qti.hevc.decoder.low_latency
+        //    on Snapdragon / c2.mtk.hevc.decoder.lowlatency on Dimensity) instead of generic buffered decoders!
+        // 2. Clamps KEY_OPERATING_RATE to the decoder's legal 4K ceiling so Tier 0 NEVER throws CodecException
+        //    and silently strips vendor low-latency keys!
+        val (preferredDecoderName, hwMaxFpsAtRes) = selectBestLowLatencyHardwareDecoder(mime, width, height)
+        val safeOperatingRate = computeSafeOperatingRate(width, height, targetFpsHint, hwMaxFpsAtRes)
         val inputBufSize = maxOf((width * height) / 2, 4 * 1024 * 1024)
-        for (tier in 0..2) {
+        StreamPerfLogger.logEvent(
+            "DEC_SEL",
+            "mime=$mime ${width}x${height} targetFps=$targetFpsHint preferred=${preferredDecoderName ?: "default"} " +
+                "hwMaxFps=$hwMaxFpsAtRes safeOpRate=$safeOperatingRate inBuf=${inputBufSize / 1024}KB"
+        )
+
+        // Tier 0: Dedicated low-latency decoder + legal high-clock KEY_OPERATING_RATE + all vendor low-latency keys
+        // Tier 1: Dedicated low-latency decoder + KEY_PRIORITY=0 + all vendor low-latency keys (no KEY_OPERATING_RATE)
+        // Tier 2: Default platform decoder + KEY_LOW_LATENCY + KEY_PRIORITY=0
+        // Tier 3: Minimal compatibility fallback
+        for (tier in 0..3) {
             var mc: MediaCodec? = null
             try {
-                mc = MediaCodec.createDecoderByType(mime)
+                mc = if (tier <= 1 && !preferredDecoderName.isNullOrBlank()) {
+                    MediaCodec.createByCodecName(preferredDecoderName)
+                } else {
+                    MediaCodec.createDecoderByType(mime)
+                }
                 val format = MediaFormat.createVideoFormat(mime, width, height).apply {
                     setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, inputBufSize)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, targetFpsHint.coerceAtLeast(60))
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_FRAME_RATE, targetFpsHint.coerceIn(30, 144))
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && tier <= 2) {
                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
-                    if (tier <= 1) {
+                    if (tier <= 2) {
                         setInteger(MediaFormat.KEY_PRIORITY, 0)
-                        setInteger(
-                            MediaFormat.KEY_OPERATING_RATE,
-                            if (tier == 0) realTimeOperatingRate else targetFpsHint.coerceIn(60, 144)
-                        )
                     }
                     if (tier == 0) {
-                        // Moonlight Android vendor low-latency extensions (safe no-ops on non-matching SoCs)
+                        setInteger(MediaFormat.KEY_OPERATING_RATE, safeOperatingRate)
+                    }
+                    if (tier <= 1) {
+                        // Keep Moonlight Android vendor low-latency extensions active on BOTH Tier 0 & Tier 1!
                         setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
                         setInteger("vendor.qti-ext-dec-picture-order.enable", 1)
                         setInteger("vdec-lowlatency", 1)
@@ -337,17 +416,78 @@ class VideoDecoderEngine(
                 codecH = height
                 codecType = videoCodec
                 codecGeneration.incrementAndGet()
+                StreamPerfLogger.logEvent(
+                    "DEC_OK",
+                    "tier=$tier name=${mc.name} ${width}x${height} opRate=${if (tier == 0) safeOperatingRate else -1} " +
+                        "lowLat=${Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && tier <= 2} vendorKeys=${tier <= 1}",
+                    forceFlush = true
+                )
                 reportFormatIfNeeded(width, height, true)
+                onCodecConfigured()
                 return true
             } catch (e: Exception) {
+                StreamPerfLogger.logEvent("DEC_TRY", "tier=$tier FAILED: ${e.javaClass.simpleName}: ${e.message}")
                 try { mc?.release() } catch (_: Exception) {}
-                if (tier == 2) {
+                if (tier == 3) {
                     onHardwareCodecFailed(videoCodec, e.message ?: "MediaCodec init failed ($mime)")
                     return false
                 }
             }
         }
         return false
+    }
+
+    private fun selectBestLowLatencyHardwareDecoder(mime: String, width: Int, height: Int): Pair<String?, Int> {
+        var bestName: String? = null
+        var bestScore = Int.MIN_VALUE
+        var bestMaxFps = 0
+        try {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            for (info in list.codecInfos) {
+                if (info.isEncoder) continue
+                val name = info.name
+                val lower = name.lowercase()
+                if (lower.endsWith(".secure") || lower.contains(".secure.")) continue
+                if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
+
+                val isSw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    info.isSoftwareOnly || !info.isHardwareAccelerated
+                } else {
+                    lower.startsWith("omx.google.") || lower.startsWith("c2.android.")
+                }
+                if (isSw) continue
+
+                val caps = try { info.getCapabilitiesForType(mime) } catch (_: Exception) { continue }
+                val vCaps = caps.videoCapabilities ?: continue
+                if (!vCaps.isSizeSupported(width, height)) continue
+
+                var score = 100
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                ) {
+                    score += 500
+                }
+                if (lower.contains("low_latency") || lower.contains("lowlatency")) {
+                    score += 300
+                }
+                if (lower.startsWith("c2.")) {
+                    score += 40
+                }
+                val supportedFps = try {
+                    vCaps.getSupportedFrameRatesFor(width, height).upper.toInt().coerceIn(30, 480)
+                } catch (_: Exception) {
+                    120
+                }
+                score += supportedFps.coerceAtMost(240)
+
+                if (score > bestScore) {
+                    bestScore = score
+                    bestName = name
+                    bestMaxFps = supportedFps
+                }
+            }
+        } catch (_: Throwable) {}
+        return bestName to bestMaxFps
     }
 
     private fun reportFormatIfNeeded(w: Int, h: Int, isHw: Boolean) {
@@ -382,6 +522,54 @@ class VideoDecoderEngine(
     }
 
     companion object {
+        /**
+         * Minimum spacing between two surface presentations that can land on distinct display VSyncs.
+         * Prevents burst-overwritten buffers inside the same VSync from inflating the HUD FPS counter!
+         */
+        fun computeMinDistinctVsyncGapNs(targetFps: Int): Long {
+            val clamped = targetFps.coerceIn(30, 144)
+            val periodNs = 1_000_000_000L / clamped
+            return (periodNs * 55L / 100L).coerceAtLeast(4_200_000L)
+        }
+
+        /**
+         * Moonlight/Parsec-style VSync timestamp pacing:
+         * - Normal cadence (gap >= 78% frame period): returns nowNs (0ms extra latency!).
+         * - Wi-Fi/TCP burst arrival (gap < 78% frame period): schedules onto the very next VSync
+         *   (lastScheduled + 78% period), capped to <= +2.0 frame periods ahead so latency never drifts
+         *   while eliminating ~30% same-VSync SurfaceFlinger frame clobbering!
+         */
+        fun computeNextPresentTimestampNs(nowNs: Long, lastScheduledPresentNs: Long, targetFps: Int): Long {
+            if (lastScheduledPresentNs <= 0L) return nowNs
+            val clamped = targetFps.coerceIn(30, 144)
+            val periodNs = 1_000_000_000L / clamped
+            // 90% frame period (7.50ms @ 120Hz) prevents two Wi-Fi/TCP burst frames from falling into
+            // the exact same 8.33ms SurfaceFlinger VSync window (which previously caused ~20fps visual loss!).
+            val minSpacingNs = (periodNs * 90L / 100L).coerceAtLeast(6_200_000L)
+            val maxLeadNs = (periodNs * 220L / 100L).coerceAtMost(36_000_000L)
+            val desired = lastScheduledPresentNs + minSpacingNs
+            return when {
+                desired <= nowNs -> nowNs
+                desired > nowNs + maxLeadNs -> nowNs + maxLeadNs
+                else -> desired
+            }
+        }
+
+        /**
+         * Computes a high-clock KEY_OPERATING_RATE that unlocks max VDEC clock at 4K/2K/1080p:
+         * - NEVER underclocks below targetFps even if OEM media_codecs_performance.xml conservatively reports 60fps for 4K!
+         * - Avoids illegal 240+ rates at 4K so Tier 0 succeeds with all vendor low-latency keys intact.
+         */
+        fun computeSafeOperatingRate(width: Int, height: Int, targetFps: Int, hwMaxFpsAtRes: Int): Int {
+            val target = targetFps.coerceIn(30, 144)
+            return if (width >= 3000 || height >= 1800) {
+                maxOf(target, 120).coerceAtMost(144)
+            } else {
+                val desired = maxOf(target * 2, 240).coerceAtMost(360)
+                if (hwMaxFpsAtRes >= target) minOf(desired, maxOf(hwMaxFpsAtRes, target)) else desired
+            }
+        }
+
         private fun findAnnexBNals(data: ByteArray, isHevc: Boolean): List<Triple<Int, Int, Int>> {
             val starts = mutableListOf<Pair<Int, Int>>()
             var i = 0

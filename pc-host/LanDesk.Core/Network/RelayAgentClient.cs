@@ -12,7 +12,7 @@ public sealed record RelayAgentStatus(bool Connected, bool SignalingOnly, string
 /// <summary>
 /// Maintains a lightweight outbound signaling connection to the Rendezvous/P2P/Relay server (~50B heartbeat / 15s):
 ///   1) Registers identity + physical LAN IPv4 endpoints + global public IPv6 endpoints + MAC address (for WOL)
-///      so authorized clients connect DIRECTLY via LAN IPv4 or public IPv6 TCP (zero media traffic on self-hosted relay!).
+///      so authorized clients connect DIRECTLY via LAN IPv4 or public IPv6 TCP (zero media traffic on Self-Hosted!).
 ///   2) Handles RELAY_P2P_OFFER: binds physical-NIC IPv6 &amp; IPv4 UDP sockets (bypassing Clash TUN!),
 ///      runs RFC 5389 STUN discovery, replies RELAY_P2P_ANSWER, executes simultaneous bidirectional UDP NAT
 ///      hole punching, and hands off the uncapped high-speed Reliable UDP P2P transport straight into RemoteHostServer!
@@ -70,9 +70,9 @@ public sealed class RelayAgentClient : IDisposable
     {
         Stop();
         var cfg = _settings.Relay;
-        if (!cfg.Enabled || string.IsNullOrWhiteSpace(cfg.ServerHost) || string.IsNullOrWhiteSpace(cfg.SecretKey))
+        if (!cfg.Enabled)
         {
-            StatusChanged?.Invoke(new RelayAgentStatus(false, true, "局域网极速直连就绪"));
+            StatusChanged?.Invoke(new RelayAgentStatus(false, true, "本地直连就绪"));
             return;
         }
 
@@ -119,13 +119,13 @@ public sealed class RelayAgentClient : IDisposable
         while (!ct.IsCancellationRequested)
         {
             var cfg = _settings.Relay;
-            string host = cfg.ServerHost?.Trim() ?? "";
+            string host = string.IsNullOrWhiteSpace(cfg.ServerHost) ? ProtocolConstants.BuiltInRelayHost : cfg.ServerHost.Trim();
             int port = cfg.ServerPort > 0 ? cfg.ServerPort : ProtocolConstants.BuiltInRelayPort;
-            string token = cfg.SecretKey?.Trim() ?? "";
+            string token = string.IsNullOrWhiteSpace(cfg.SecretKey) ? ProtocolConstants.BuiltInRelayToken : cfg.SecretKey.Trim();
 
-            if (!cfg.Enabled || string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(token))
+            if (!cfg.Enabled)
             {
-                StatusChanged?.Invoke(new RelayAgentStatus(false, true, "局域网极速直连就绪"));
+                StatusChanged?.Invoke(new RelayAgentStatus(false, true, "本地直连就绪"));
                 return;
             }
 
@@ -251,7 +251,7 @@ public sealed class RelayAgentClient : IDisposable
                         if (!string.IsNullOrEmpty(sessionToken))
                         {
                             // Note: pass sessionCts.Token ONLY for signaling write, and outer `ct` for P2P session lifetime
-                            // so a later self-hosted relay blip NEVER interrupts an already-established direct P2P stream!
+                            // so a later Self-Hosted blip NEVER interrupts an already-established direct P2P stream!
                             _ = Task.Run(() => HandleP2pOfferAsync(
                                 stream, sigWriteLock, token, sessionToken, clientName, clientIp,
                                 clientEndpoints, clientNatType, clientPortDelta, stunV4, stunV6, sessionCts.Token, ct), ct);
@@ -570,7 +570,7 @@ public sealed class RelayAgentClient : IDisposable
                 await EnsureStandbyBundleAsync(stunV4, serviceCt).ConfigureAwait(false);
             }, serviceCt);
 
-            // Reply RELAY_P2P_ANSWER to self-hosted signaling server immediately (<2ms when pre-warmed!) so phone starts punching simultaneously!
+            // Reply RELAY_P2P_ANSWER to Self-Hosted signaling server immediately (<2ms when pre-warmed!) so phone starts punching simultaneously!
             await sigWriteLock.WaitAsync(sigCt).ConfigureAwait(false);
             try
             {

@@ -2,7 +2,6 @@ package com.landesk.client.ui
 
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
-import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -207,6 +206,11 @@ class HomeActivity : ComponentActivity() {
             renderAll()
         }
         switchBottomTab(BottomTab.DEVICES, animate = false)
+        mainHandler.postDelayed({
+            if (!isFinishing && !isDestroyed) {
+                OtaUpdateManager.checkForUpdate(this, userInitiated = false)
+            }
+        }, 2200L)
     }
 
     private fun configureLightSystemBars() {
@@ -329,15 +333,8 @@ class HomeActivity : ComponentActivity() {
     }
 
     private fun refreshCloudOnlineHostsAsync() {
-        val prefs = savedStore.loadRelayPrefs()
-        if (prefs.serverHost.isBlank() || prefs.accessToken.isBlank()) {
-            if (cloudOnlineHosts.isNotEmpty()) {
-                cloudOnlineHosts = emptyList()
-                renderAll()
-            }
-            return
-        }
         if (!cloudPollInFlight.compareAndSet(false, true)) return
+        val prefs = savedStore.loadRelayPrefs()
         Thread({
             try {
                 val (list, err) = RelayRendezvousClient.fetchOnlineHosts(
@@ -627,7 +624,7 @@ class HomeActivity : ComponentActivity() {
             isClickable = true
         }
 
-        // Top Navigation Bar:  <  [● 在线]  Windows PC   ⋮
+        // Top Navigation Bar:  <  [● 在线]  WORKSTATION-PC   ⋮
         detailNavBar = LinearLayout(this).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -667,7 +664,7 @@ class HomeActivity : ComponentActivity() {
         })
 
         detailTopHostName = TextView(this).apply {
-            text = "Windows PC"
+            text = "WORKSTATION-PC"
             textSize = 18.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(txtPrimary)
@@ -803,7 +800,7 @@ class HomeActivity : ComponentActivity() {
         addrCard.addView(addrInfo, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(10) })
 
         detailWolBtn = TextView(this).apply {
-            text = "⚡ 开机"
+            text = "远程开机"
             textSize = 12.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#B45309"))
@@ -861,6 +858,18 @@ class HomeActivity : ComponentActivity() {
             gravity = Gravity.END
             setPadding(0, dp(12), 0, 0)
         }
+        val btnAutoUnlock = TextView(this).apply {
+            text = "自动解锁"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#059669"))
+            background = lightRoundedBg(Color.parseColor("#ECFDF5"), 9, Color.parseColor("#A7F3D0"))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            attachSpringPress(this, 0.94f)
+            setOnClickListener { activeDetailDevice?.let { showDeviceAutoUnlockDialog(it) } }
+        }
+        profBtns.addView(btnAutoUnlock, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) })
+
         val btnEditProf = TextView(this).apply {
             text = "修改预设"
             textSize = 12.5f
@@ -1540,7 +1549,7 @@ class HomeActivity : ComponentActivity() {
             setPadding(0, dp(6), 0, dp(6))
         }
         val addrPill = TextView(this).apply {
-            text = if (item.online) "⚡ ${item.addressLabel}" else "地址 ${item.addressLabel}"
+            text = if (item.online) "直连 ${item.addressLabel}" else "地址 ${item.addressLabel}"
             textSize = 11.5f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(if (item.online) uuBlue else txtSecondary)
@@ -1558,7 +1567,7 @@ class HomeActivity : ComponentActivity() {
         addrRow.addView(addrPill)
         if (!item.online && item.macAddress.isNotBlank()) {
             val wolPill = TextView(this).apply {
-                text = "⚡ 开机"
+                text = "WOL 开机"
                 textSize = 11f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.parseColor("#B45309"))
@@ -1650,10 +1659,12 @@ class HomeActivity : ComponentActivity() {
             "jpeg" -> "JPEG 4:4:4"
             else -> "H.265 自动"
         }
+        val prioText = if (prof.streamPriority.equals("fps", ignoreCase = true)) "帧率优先(≥${prof.fpsPriorityFloor}fps)" else "画质优先"
+        val unlockText = if (prof.autoUnlockEnabled && prof.autoUnlockPassword.isNotEmpty()) "锁屏自动解锁：已开启" else "锁屏自动解锁：未配置"
         detailProfileSummary.text = buildString {
-            appendLine("画面规格：$resText · ${prof.fps}帧 · ${prof.bitrateKbps / 1000}M · $codecText")
-            appendLine("操控方式：$modeText · 灵敏度 ${"%.2f".format(prof.trackpadSensitivity)}x · ${if (prof.trackpadAcceleration) "精确移动" else "线性"}")
-            append("虚拟鼠标：$curText (${(prof.virtualCursorSize * 100f).roundToInt()}%) · 声音${if (prof.audioEnabled) "开" else "关"} · 剪贴板${if (prof.clipboardSyncEnabled) "同步" else "关闭"}")
+            appendLine("画面规格：$resText · ${prof.fps}帧 · ${prof.bitrateKbps / 1000}M · $codecText · $prioText")
+            appendLine("操控方式：$modeText · 灵敏度 ${"%.2f".format(prof.trackpadSensitivity)}x · 游戏鼠标${if (prof.gameMouseMode == "AUTO") "智能适配" else prof.gameMouseMode}")
+            append("虚拟鼠标：$curText (${(prof.virtualCursorSize * 100f).roundToInt()}%) · 声音${if (prof.audioEnabled) "开" else "关"} · $unlockText")
         }
     }
 
@@ -1703,25 +1714,16 @@ class HomeActivity : ComponentActivity() {
             bottomMargin = dp(14)
         })
 
-        // Action List Card
+        // Action List Card (100% Unified Flat 2D Vector Icons — Zero Emojis!)
         val menuCard = LinearLayout(this).apply {
             orientation = VERTICAL
             background = lightRoundedBg(bgCard, 16, borderSubtle)
             elevation = dp(1).toFloat()
         }
-        menuCard.addView(buildMineRow("⚡", "手动输入 IP 地址直连", "支持自定义局域网或 IPv6 直连端口") { showManualConnectDialog() })
+        menuCard.addView(buildMineRow(FlatIcon.LINK_CHAIN, uuBlue, "手动输入 IP 地址直连", "支持自定义局域网或公网端口") { showManualConnectDialog() })
         menuCard.addView(View(this).apply { setBackgroundColor(borderSubtle) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply { marginStart = dp(16); marginEnd = dp(16) })
-        val relayCfg = savedStore.loadRelayPrefs()
-        val relaySub = if (relayCfg.serverHost.isNotBlank() && relayCfg.accessToken.isNotBlank()) {
-            "已配置：${relayCfg.serverHost}:${relayCfg.serverPort}"
-        } else {
-            "留空为纯局域网模式（如需异网/5G穿透可自行填写自建服务器）"
-        }
-        menuCard.addView(buildMineRow("🌐", "公网信令 / 中继服务器（可选）", relaySub) { showRelayServerConfigDialog() })
-        menuCard.addView(View(this).apply { setBackgroundColor(borderSubtle) },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply { marginStart = dp(16); marginEnd = dp(16) })
-        menuCard.addView(buildMineRow("🔄", "立即重新扫描在线设备与壁纸", "同步局域网/后台在线列表及桌面壁纸缩略图") {
+        menuCard.addView(buildMineRow(FlatIcon.REFRESH_ARROW, Color.parseColor("#0891B2"), "立即重新扫描在线设备与壁纸", "同步局域网/后台在线列表及桌面壁纸缩略图") {
             wallpaperFetchLastMs.clear()
             scanner.triggerImmediateProbe()
             refreshCloudOnlineHostsAsync()
@@ -1730,17 +1732,28 @@ class HomeActivity : ComponentActivity() {
         })
         menuCard.addView(View(this).apply { setBackgroundColor(borderSubtle) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply { marginStart = dp(16); marginEnd = dp(16) })
-        menuCard.addView(buildMineRow("🚀", "v5.9.0 零马赛克高斯液态玻璃 · 双端预热秒连 P2P · 键盘自动收起侧栏", "FILTER_MODE_LINEAR + 13 抽头高斯模糊彻底消除马赛克 · PC 预热待命 + 手机并行开池 · 左侧对齐居中") {
-            AlertDialog.Builder(this)
-                .setTitle("LanDesk v5.9.0 零马赛克液态玻璃与双端极速直连版")
-                .setMessage(
-                    "1. 彻底修复 Android AGSL 采样马赛克问题：启用硬件双线性过滤 (FILTER_MODE_LINEAR)、提升实时采样精度至 640p，并升级为 13 抽头双环真高斯模糊 + Glisse 球面弯月折射，实现苹果/Glisse 级丝滑满帧液态玻璃。\n" +
-                    "2. 双端极速公网 P2P 握手：电脑端新增后台预热待命 UDP 通道（0ms 响应，彻底取消 750ms 海外 IPv6 STUN 死等）+ 极速梳状扫描；手机端在信令往返期间并行预开 160 路 NIO 通道并即时唤醒交接，同网络二次直连大幅提速。\n" +
-                    "3. 唤起手机键盘/输入法时自动完整隐藏左右液态玻璃侧栏，收起键盘后自动平滑弹回，彻底告别遮挡。\n" +
-                    "4. 左侧 1~2 个快捷键时自动与右侧液态玻璃保持相同居中边距和自然宽度，顶部刚好自然贴合摄像头挖孔外缘。"
-                )
-                .setPositiveButton("知道了", null)
-                .show()
+        menuCard.addView(buildMineRow(FlatIcon.SPEED_GAUGE, Color.parseColor("#0EA5E9"), "性能诊断日志（卡顿 / 码率排查）", "自动记录每次远控的网络、硬解与刷新率数据，支持一键复制与导出 .txt") {
+            PerfLogDialog.show(this, ModernDialogTheme.LIGHT)
+        })
+        menuCard.addView(View(this).apply { setBackgroundColor(borderSubtle) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply { marginStart = dp(16); marginEnd = dp(16) })
+        menuCard.addView(buildMineRow(FlatIcon.REFRESH_ARROW, Color.parseColor("#10B981"), "检查新版本（自建 OTA 在线更新）", "从自建更新服务器自动获取最新安装包，一键下载覆盖升级") {
+            OtaUpdateManager.checkForUpdate(this, userInitiated = true)
+        })
+        menuCard.addView(View(this).apply { setBackgroundColor(borderSubtle) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply { marginStart = dp(16); marginEnd = dp(16) })
+        menuCard.addView(buildMineRow(FlatIcon.INFO_CIRCLE, Color.parseColor("#6366F1"), "v6.3.0 高帧满血优化 · 智能屏幕匹配 · 主机编码遥测", "消除 VCN 重复帧拥堵 · 修复高刷 VSync 掉帧 · 匹配手机屏幕立满 120fps") {
+            ModernFlatDialog.showInfo(
+                context = this,
+                theme = ModernDialogTheme.LIGHT,
+                title = "LanDesk v6.3.0 升级说明",
+                subtitle = "120fps 满帧优化 · 零重复帧 VCN 保护 · 主机诊断遥测",
+                icon = FlatIcon.SPEED_GAUGE,
+                message =
+                    "1. 电脑端零浪费 VCN 保护：桌面无像素更新且编码器队列已有在编帧时，自动跳过冗余重复 4K 帧（彻底释放被重复帧占用的 AMD VCN/NVENC 通道），同步升级 2ms 事件驱动 DWM 采集与 10fps 桌面保底节拍。\n\n" +
+                    "2. 手机端 VSync 节拍与智能满帧：收紧 120Hz 渲染间隔至 90% 周期，消除突发包同 VSync 覆盖掉帧；开启「匹配手机屏幕」同步对齐手机物理分辨率编码（如 2560 档，手机屏 1:1 清晰且 VCN 负载直降 60%+）；120fps「帧率优先」默认保底自动提升至 100fps。\n\n" +
+                    "3. 主机端编码器与后台占用诊断：握手与性能日志自动记录实际硬编码器、显卡列表及后台录屏/即时回放(AMDRSServ)占用状态，一秒定位帧率瓶颈。"
+            )
         })
         mineSummaryContainer.addView(menuCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(14)
@@ -1759,8 +1772,9 @@ class HomeActivity : ComponentActivity() {
             textSize = 14f
             setTextColor(txtPrimary)
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val (localVerName, _) = OtaUpdateManager.getLocalVersionInfo(this)
         verCard.addView(TextView(this).apply {
-            text = "v5.9.0"
+            text = "v$localVerName"
             textSize = 13.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(uuBlue)
@@ -1768,7 +1782,7 @@ class HomeActivity : ComponentActivity() {
         mineSummaryContainer.addView(verCard)
     }
 
-    private fun buildMineRow(icon: String, title: String, sub: String, onClick: () -> Unit): LinearLayout {
+    private fun buildMineRow(icon: FlatIcon, accentColor: Int, title: String, sub: String, onClick: () -> Unit): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1776,45 +1790,158 @@ class HomeActivity : ComponentActivity() {
             attachSpringPress(this, 0.98f)
             setOnClickListener { onClick() }
         }
-        row.addView(TextView(this).apply { text = icon; textSize = 18f; gravity = Gravity.CENTER },
-            LinearLayout.LayoutParams(dp(28), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(12) })
+        val badge = FrameLayout(this).apply {
+            val softBg = Color.argb(24, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+            background = lightRoundedBg(softBg, 10)
+            addView(FlatIconView(this@HomeActivity, icon, accentColor, 1.85f), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+        }
+        row.addView(badge, LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(12) })
         val col = LinearLayout(this).apply { orientation = VERTICAL }
         col.addView(TextView(this).apply { text = title; textSize = 14.5f; setTypeface(null, Typeface.BOLD); setTextColor(txtPrimary) })
         col.addView(TextView(this).apply { text = sub; textSize = 12f; setTextColor(txtSecondary); setPadding(0, dp(2), 0, 0) })
         row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
-        row.addView(TextView(this).apply { text = "›"; textSize = 20f; setTextColor(txtMuted) })
+        row.addView(FlatIconView(this, FlatIcon.CHEVRON_RIGHT, txtMuted, 1.75f), LinearLayout.LayoutParams(dp(16), dp(16)))
         return row
     }
 
-    // ==================== DIALOGS & ACTIONS ====================
+    // ==================== DIALOGS & ACTIONS (100% UNIFIED MODERN FLAT 2D!) ====================
 
     private fun showDeviceMoreMenu(item: UnifiedDeviceItem) {
         val macHint = if (item.macAddress.isNotBlank()) item.macAddress else "未设置"
-        val options = arrayOf(
-            if (item.isFavorite) "取消收藏此电脑" else "收藏置顶此电脑",
-            "⚡ 发送远程开机信号 (WOL)",
-            "🏷️ 设置网卡 MAC 地址 ($macHint)",
-            "修改默认连接地址 (${item.addressLabel})",
-            "修改此电脑画质与操控预设",
-            "从设备列表移除"
-        )
-        AlertDialog.Builder(this)
-            .setTitle(item.hostName)
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> {
-                        savedStore.toggleFavorite(item.deviceId, item.hostName, item.ip, item.port)
-                        lastDevicesRenderSignature = ""
-                        renderAll()
-                    }
-                    1 -> triggerWakeOnLan(item)
-                    2 -> showEditMacDialog(item)
-                    3 -> showEditAddressDialog(item)
-                    4 -> showQuickProfileDialog(item)
-                    5 -> showRemoveDeviceDialog(item)
+        val prof = profileStore.load(item.deviceId, item.ip, item.hostName)
+        val unlockSub = if (prof.autoUnlockEnabled && prof.autoUnlockPassword.isNotEmpty()) "已开启自动解锁" else "设置后连入锁屏自动输密进桌面"
+
+        ModernFlatDialog.showActionSheet(
+            context = this,
+            theme = ModernDialogTheme.LIGHT,
+            title = item.hostName,
+            subtitle = item.addressLabel,
+            icon = FlatIcon.DESKTOP_PC,
+            options = listOf(
+                ModernActionOption(
+                    icon = if (item.isFavorite) FlatIcon.STAR_FILLED else FlatIcon.HOME_FAVORITE,
+                    title = if (item.isFavorite) "取消收藏此电脑" else "收藏置顶此电脑",
+                    subtitle = "在收藏栏快速找到这台设备",
+                    accentColor = uuAmber
+                ) {
+                    savedStore.toggleFavorite(item.deviceId, item.hostName, item.ip, item.port)
+                    lastDevicesRenderSignature = ""
+                    renderAll()
+                },
+                ModernActionOption(
+                    icon = FlatIcon.KEY_CREDENTIAL,
+                    title = "开机/锁屏自动输入密码",
+                    subtitle = unlockSub,
+                    accentColor = Color.parseColor("#059669")
+                ) {
+                    showDeviceAutoUnlockDialog(item)
+                },
+                ModernActionOption(
+                    icon = FlatIcon.POWER,
+                    title = "发送远程开机信号 (WOL)",
+                    subtitle = "向局域网内休眠/关机电脑发送魔术包",
+                    accentColor = Color.parseColor("#D97706")
+                ) {
+                    triggerWakeOnLan(item)
+                },
+                ModernActionOption(
+                    icon = FlatIcon.SETTINGS_GEAR,
+                    title = "设置网卡 MAC 地址",
+                    subtitle = "当前：$macHint"
+                ) {
+                    showEditMacDialog(item)
+                },
+                ModernActionOption(
+                    icon = FlatIcon.LINK_CHAIN,
+                    title = "修改默认连接地址",
+                    subtitle = item.addressLabel
+                ) {
+                    showEditAddressDialog(item)
+                },
+                ModernActionOption(
+                    icon = FlatIcon.QUALITY_SLIDERS,
+                    title = "修改画质与操控预设",
+                    subtitle = "分辨率 / 帧率优先 / 编码规格"
+                ) {
+                    showQuickProfileDialog(item)
+                },
+                ModernActionOption(
+                    icon = FlatIcon.TRASH_BIN,
+                    title = "从设备列表移除",
+                    subtitle = "仅移除本地记录，不影响电脑端运行",
+                    isDanger = true
+                ) {
+                    showRemoveDeviceDialog(item)
                 }
-            }
-            .show()
+            )
+        )
+    }
+
+    private fun showDeviceAutoUnlockDialog(item: UnifiedDeviceItem) {
+        val current = profileStore.load(item.deviceId, item.ip, item.hostName)
+        val hasSaved = current.autoUnlockPassword.isNotEmpty()
+        val p = ModernFlatDialog.palette(ModernDialogTheme.LIGHT)
+
+        val box = LinearLayout(this).apply { orientation = VERTICAL }
+        val swRow = LinearLayout(this).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(p.surfaceBg, 13, p.surfaceBorder)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        val swCol = LinearLayout(this).apply { orientation = VERTICAL }
+        swCol.addView(TextView(this).apply { text = "连入锁屏时自动解锁进入桌面"; textSize = 13.5f; setTypeface(null, Typeface.BOLD); setTextColor(p.titleColor) })
+        swCol.addView(TextView(this).apply { text = "电脑开机或锁屏时自动输入 Windows PIN/密码并回车"; textSize = 11.5f; setTextColor(p.mutedColor) })
+        val swEnable = Switch(this).apply { isChecked = current.autoUnlockEnabled }
+        swRow.addView(swCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        swRow.addView(swEnable)
+        box.addView(swRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
+
+        val edtPwd = ModernFlatDialog.makeStyledInput(
+            context = this,
+            theme = ModernDialogTheme.LIGHT,
+            hintText = if (hasSaved) "已保存锁屏密码（留空保持不变，或输入新密码）" else "输入电脑 Windows 锁屏 PIN 或登录密码",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        )
+        box.addView(edtPwd, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        ModernFlatDialog.showCustom(
+            context = this,
+            theme = ModernDialogTheme.LIGHT,
+            title = "${item.hostName} 自动解锁",
+            subtitle = "密码仅保存在本机并加密同步至电脑",
+            icon = FlatIcon.KEY_CREDENTIAL,
+            iconAccentColor = Color.parseColor("#059669"),
+            contentView = box,
+            positiveLabel = "保存",
+            onPositive = { dlg ->
+                val entered = edtPwd.text.toString()
+                val finalPwd = if (entered.isNotEmpty()) entered else current.autoUnlockPassword
+                val enable = (swEnable.isChecked || entered.isNotEmpty()) && finalPwd.isNotEmpty()
+                profileStore.save(
+                    item.deviceId,
+                    item.ip,
+                    current.copy(autoUnlockEnabled = enable, autoUnlockPassword = finalPwd),
+                    item.hostName
+                )
+                if (activeDetailDevice?.stableKey == item.stableKey) bindDetailView(item)
+                Toast.makeText(this, if (enable) "已开启自动解锁，下次进入锁屏将自动输密进桌面" else "已更新自动解锁配置", Toast.LENGTH_SHORT).show()
+                dlg.dismiss()
+            },
+            neutralLabel = if (hasSaved) "清除密码" else null,
+            onNeutral = if (hasSaved) { dlg ->
+                profileStore.save(
+                    item.deviceId,
+                    item.ip,
+                    current.copy(autoUnlockEnabled = false, autoUnlockPassword = ""),
+                    item.hostName
+                )
+                if (activeDetailDevice?.stableKey == item.stableKey) bindDetailView(item)
+                Toast.makeText(this, "已清除保存的锁屏密码", Toast.LENGTH_SHORT).show()
+                dlg.dismiss()
+            } else null,
+            negativeLabel = "取消"
+        )
     }
 
     private fun triggerWakeOnLan(item: UnifiedDeviceItem) {
@@ -1834,27 +1961,33 @@ class HomeActivity : ComponentActivity() {
     }
 
     private fun showEditMacDialog(item: UnifiedDeviceItem, sendAfterSave: Boolean = false) {
-        val box = LinearLayout(this).apply {
-            orientation = VERTICAL
-            setPadding(dp(20), dp(14), dp(20), dp(6))
-        }
+        val p = ModernFlatDialog.palette(ModernDialogTheme.LIGHT)
+        val box = LinearLayout(this).apply { orientation = VERTICAL }
         box.addView(TextView(this).apply {
-            text = "电脑局域网在线时会自动获取 MAC 地址；若尚未自动记录，可在此手动填写（格式如 AA:BB:CC:DD:EE:FF）："
+            text = "电脑局域网在线时会自动获取 MAC 地址；若尚未自动记录，可在此手动填写（如 AA:BB:CC:DD:EE:FF）："
             textSize = 12.5f
-            setTextColor(txtSecondary)
+            setTextColor(p.mutedColor)
             setPadding(0, 0, 0, dp(10))
         })
-        val edtMac = EditText(this).apply {
-            hint = "AA:BB:CC:DD:EE:FF"
-            setText(item.macAddress)
+        val edtMac = ModernFlatDialog.makeStyledInput(
+            context = this,
+            theme = ModernDialogTheme.LIGHT,
+            hintText = "AA:BB:CC:DD:EE:FF",
+            initialText = item.macAddress,
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
-        }
-        box.addView(edtMac)
+        )
+        box.addView(edtMac, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        AlertDialog.Builder(this)
-            .setTitle("设置 ${item.hostName} 网卡 MAC (WOL)")
-            .setView(box)
-            .setPositiveButton(if (sendAfterSave) "保存并开机" else "保存") { _, _ ->
+        ModernFlatDialog.showCustom(
+            context = this,
+            theme = ModernDialogTheme.LIGHT,
+            title = "设置网卡 MAC (WOL)",
+            subtitle = item.hostName,
+            icon = FlatIcon.POWER,
+            iconAccentColor = Color.parseColor("#D97706"),
+            contentView = box,
+            positiveLabel = if (sendAfterSave) "保存并开机" else "保存",
+            onPositive = { dlg ->
                 val norm = WakeOnLanSender.normalizeMac(edtMac.text.toString())
                 if (norm == null) {
                     Toast.makeText(this, "MAC 地址格式无效，请输入 12 位十六进制字符", Toast.LENGTH_SHORT).show()
@@ -1867,36 +2000,43 @@ class HomeActivity : ComponentActivity() {
                     }
                     lastDevicesRenderSignature = ""
                     renderAll()
+                    dlg.dismiss()
                     if (sendAfterSave) triggerWakeOnLan(updated)
                     else Toast.makeText(this, "已保存 MAC: $norm", Toast.LENGTH_SHORT).show()
                 }
-            }
-            .setNegativeButton("取消", null)
-            .show()
+            },
+            negativeLabel = "取消"
+        )
     }
 
     private fun showEditAddressDialog(item: UnifiedDeviceItem) {
-        val box = LinearLayout(this).apply {
-            orientation = VERTICAL
-            setPadding(dp(20), dp(14), dp(20), dp(6))
-        }
-        val edtIp = EditText(this).apply {
-            hint = "电脑 IP 地址"
-            setText(item.ip)
+        val box = LinearLayout(this).apply { orientation = VERTICAL }
+        val edtIp = ModernFlatDialog.makeStyledInput(
+            context = this,
+            theme = ModernDialogTheme.LIGHT,
+            hintText = "电脑 IP 地址",
+            initialText = item.ip,
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        }
-        val edtPort = EditText(this).apply {
-            hint = "端口 (默认 21118)"
-            setText(item.port.toString())
+        )
+        val edtPort = ModernFlatDialog.makeStyledInput(
+            context = this,
+            theme = ModernDialogTheme.LIGHT,
+            hintText = "端口 (默认 21118)",
+            initialText = item.port.toString(),
             inputType = InputType.TYPE_CLASS_NUMBER
-        }
-        box.addView(edtIp)
-        box.addView(edtPort)
+        )
+        box.addView(edtIp, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        box.addView(edtPort, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        AlertDialog.Builder(this)
-            .setTitle("编辑 ${item.hostName} 默认地址")
-            .setView(box)
-            .setPositiveButton("保存") { _, _ ->
+        ModernFlatDialog.showCustom(
+            context = this,
+            theme = ModernDialogTheme.LIGHT,
+            title = "编辑默认连接地址",
+            subtitle = item.hostName,
+            icon = FlatIcon.LINK_CHAIN,
+            contentView = box,
+            positiveLabel = "保存",
+            onPositive = { dlg ->
                 val newIp = edtIp.text.toString().trim()
                 val newPort = edtPort.text.toString().trim().toIntOrNull() ?: ProtocolConstants.DEFAULT_TCP_PORT
                 if (newIp.isNotEmpty()) {
@@ -1916,74 +2056,93 @@ class HomeActivity : ComponentActivity() {
                     lastDevicesRenderSignature = ""
                     renderAll()
                 }
-            }
-            .setNegativeButton("取消", null)
-            .show()
+                dlg.dismiss()
+            },
+            negativeLabel = "取消"
+        )
     }
 
     private fun showQuickProfileDialog(item: UnifiedDeviceItem) {
         val current = profileStore.load(item.deviceId, item.ip, item.hostName)
-        val presets = arrayOf(
-            "原生 4K 120 帧游戏 (4K · 120帧 · 200M动态 · H.265)",
-            "极速 2K 120 帧游戏 (2K · 120帧 · 80M动态 · H.265)",
-            "1080P 高帧流畅 (1080P · 120帧 · 40M动态 · H.265)",
-            "办公文字锐利 (2K · 60帧 · 50M动态 · 虚拟鼠标)",
-            "5G / 弱网省流 (720P · 30帧 · 6M动态 · H.265)"
-        )
-        AlertDialog.Builder(this)
-            .setTitle("为 ${item.hostName} 选择预设")
-            .setItems(presets) { _, idx ->
-                val updated = when (idx) {
-                    0 -> current.copy(maxWidth = 3840, fps = 120, bitrateKbps = 200_000, codec = "hevc", colorMode = "420")
-                    1 -> current.copy(maxWidth = 2560, fps = 120, bitrateKbps = 80_000, codec = "hevc", colorMode = "420")
-                    2 -> current.copy(maxWidth = 1920, fps = 120, bitrateKbps = 40_000, codec = "hevc", colorMode = "420")
-                    3 -> current.copy(maxWidth = 2560, fps = 60, bitrateKbps = 50_000, codec = "hevc", inputModeName = ControlInputMode.VIRTUAL_MOUSE.name)
-                    else -> current.copy(maxWidth = 1280, fps = 30, bitrateKbps = 6_000, codec = "hevc", colorMode = "420")
+        fun applyPreset(updated: HostProfile) {
+            profileStore.save(item.deviceId, item.ip, updated, item.hostName)
+            bindDetailView(item)
+            Toast.makeText(this, "已保存预设，下次进入桌面自动生效", Toast.LENGTH_SHORT).show()
+        }
+
+        ModernFlatDialog.showActionSheet(
+            context = this,
+            theme = ModernDialogTheme.LIGHT,
+            title = "选择画质与流畅预设",
+            subtitle = item.hostName,
+            icon = FlatIcon.QUALITY_SLIDERS,
+            options = listOf(
+                ModernActionOption(FlatIcon.DISPLAY, "原生 4K 120 帧 · 画质优先", "4K · 120帧 · 200M 动态 · H.265", uuBlue) {
+                    applyPreset(current.copy(maxWidth = 3840, fps = 120, bitrateKbps = 200_000, codec = "hevc", colorMode = "420", streamPriority = "quality"))
+                },
+                ModernActionOption(FlatIcon.SPEED_GAUGE, "5G 4K 稳 60 帧 · 帧率优先", "带宽不足自动降码率/分辨率保底 60fps", Color.parseColor("#0891B2")) {
+                    applyPreset(current.copy(maxWidth = 3840, fps = 60, bitrateKbps = 45_000, codec = "hevc", colorMode = "420", streamPriority = "fps", fpsPriorityFloor = 60))
+                },
+                ModernActionOption(FlatIcon.GAMEPAD, "极速 2K 120 帧游戏", "2K · 120帧 · 80M 动态 · H.265", Color.parseColor("#6366F1")) {
+                    applyPreset(current.copy(maxWidth = 2560, fps = 120, bitrateKbps = 80_000, codec = "hevc", colorMode = "420", streamPriority = "fps", fpsPriorityFloor = 90))
+                },
+                ModernActionOption(FlatIcon.CURSOR_TARGET, "办公文字锐利模式", "2K · 60帧 · 50M · 虚拟鼠标", Color.parseColor("#059669")) {
+                    applyPreset(current.copy(maxWidth = 2560, fps = 60, bitrateKbps = 50_000, codec = "hevc", inputModeName = ControlInputMode.VIRTUAL_MOUSE.name, streamPriority = "quality"))
+                },
+                ModernActionOption(FlatIcon.WIFI_SIGNAL, "弱网极致省流稳帧", "720P · 60帧保底 · 8M 动态 · 帧率优先", Color.parseColor("#D97706")) {
+                    applyPreset(current.copy(maxWidth = 1280, fps = 60, bitrateKbps = 8_000, codec = "hevc", colorMode = "420", streamPriority = "fps", fpsPriorityFloor = 60))
                 }
-                profileStore.save(item.deviceId, item.ip, updated, item.hostName)
-                bindDetailView(item)
-                Toast.makeText(this, "已保存预设，下次进入桌面自动生效", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("取消", null)
-            .show()
+            )
+        )
     }
 
     private fun showRemoveDeviceDialog(item: UnifiedDeviceItem) {
-        AlertDialog.Builder(this)
-            .setTitle("移除设备")
-            .setMessage("要从列表中移除 ${item.hostName} (${item.addressLabel}) 吗？")
-            .setPositiveButton("移除") { _, _ ->
-                savedStore.removeByIp(item.ip)
-                lastDevicesRenderSignature = ""
-                if (activeDetailDevice?.ip == item.ip) closeDeviceDetail() else renderAll()
-            }
-            .setNegativeButton("取消", null)
-            .show()
+        ModernFlatDialog.showConfirm(
+            context = this,
+            theme = ModernDialogTheme.LIGHT,
+            title = "移除设备",
+            message = "要从列表中移除 ${item.hostName} (${item.addressLabel}) 吗？仅清理本地列表记录，不会影响电脑端服务。",
+            icon = FlatIcon.TRASH_BIN,
+            positiveLabel = "移除",
+            negativeLabel = "取消",
+            danger = true
+        ) {
+            savedStore.removeByIp(item.ip)
+            lastDevicesRenderSignature = ""
+            if (activeDetailDevice?.ip == item.ip) closeDeviceDetail() else renderAll()
+        }
     }
 
     private fun showManualConnectDialog() {
-        val box = LinearLayout(this).apply {
-            orientation = VERTICAL
-            setPadding(dp(20), dp(14), dp(20), dp(6))
-        }
-        val edtHost = EditText(this).apply {
-            hint = "输入电脑 IP 地址 (如 192.168.1.100)"
+        val box = LinearLayout(this).apply { orientation = VERTICAL }
+        val edtHost = ModernFlatDialog.makeStyledInput(
+            context = this,
+            theme = ModernDialogTheme.LIGHT,
+            hintText = "输入电脑 IP 地址 (如 192.168.1.100)",
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        }
-        val edtPort = EditText(this).apply {
-            hint = "端口 (默认 21118)"
-            setText(ProtocolConstants.DEFAULT_TCP_PORT.toString())
+        )
+        val edtPort = ModernFlatDialog.makeStyledInput(
+            context = this,
+            theme = ModernDialogTheme.LIGHT,
+            hintText = "端口 (默认 21118)",
+            initialText = ProtocolConstants.DEFAULT_TCP_PORT.toString(),
             inputType = InputType.TYPE_CLASS_NUMBER
-        }
-        box.addView(edtHost)
-        box.addView(edtPort)
+        )
+        box.addView(edtHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        box.addView(edtPort, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        AlertDialog.Builder(this)
-            .setTitle("手动连接设备")
-            .setView(box)
-            .setPositiveButton("立即连接") { _, _ ->
+        ModernFlatDialog.showCustom(
+            context = this,
+            theme = ModernDialogTheme.LIGHT,
+            title = "手动连接设备",
+            subtitle = "支持局域网 IPv4 或公网 IPv6 直连",
+            icon = FlatIcon.LINK_CHAIN,
+            contentView = box,
+            positiveLabel = "立即连接",
+            onPositive = { dlg ->
                 val ip = edtHost.text.toString().trim()
                 val port = edtPort.text.toString().trim().toIntOrNull() ?: ProtocolConstants.DEFAULT_TCP_PORT
+                dlg.dismiss()
                 if (ip.isNotEmpty()) {
                     launchRemoteSession(
                         ip = ip,
@@ -1994,70 +2153,9 @@ class HomeActivity : ComponentActivity() {
                         useCloudService = false
                     )
                 }
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    private fun showRelayServerConfigDialog() {
-        val cur = savedStore.loadRelayPrefs()
-        val box = LinearLayout(this).apply {
-            orientation = VERTICAL
-            setPadding(dp(20), dp(14), dp(20), dp(6))
-        }
-        box.addView(TextView(this).apply {
-            text = "开源版默认纯局域网零配置直连。如需在 5G / 异地 Wi-Fi 下通过自建信令/中继服务器穿透连接，可在此填写您自己的服务器信息："
-            textSize = 12.5f
-            setTextColor(txtSecondary)
-            setPadding(0, 0, 0, dp(10))
-        })
-        val edtHost = EditText(this).apply {
-            hint = "服务器地址（留空禁用，如 relay.example.com）"
-            setText(cur.serverHost)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        }
-        val edtPort = EditText(this).apply {
-            hint = "端口（默认 18443）"
-            setText(cur.serverPort.toString())
-            inputType = InputType.TYPE_CLASS_NUMBER
-        }
-        val edtToken = EditText(this).apply {
-            hint = "访问密钥 Token（留空禁用）"
-            setText(cur.accessToken)
-            inputType = InputType.TYPE_CLASS_TEXT
-        }
-        box.addView(edtHost)
-        box.addView(edtPort)
-        box.addView(edtToken)
-
-        AlertDialog.Builder(this)
-            .setTitle("自建公网信令 / 中继服务器（可选）")
-            .setView(box)
-            .setPositiveButton("保存") { _, _ ->
-                val host = edtHost.text.toString().trim()
-                val port = edtPort.text.toString().trim().toIntOrNull()
-                    ?.takeIf { it in 1..65535 } ?: ProtocolConstants.DEFAULT_RELAY_PORT
-                val token = edtToken.text.toString().trim()
-                savedStore.saveRelayPrefs(PublicRelayPrefs(host, port, token))
-                lastMineRenderSignature = ""
-                if (host.isNotEmpty() && token.isNotEmpty()) {
-                    refreshCloudOnlineHostsAsync()
-                    Toast.makeText(this, "已保存自建服务器 $host:$port", Toast.LENGTH_SHORT).show()
-                } else {
-                    cloudOnlineHosts = emptyList()
-                    Toast.makeText(this, "已切换为纯局域网直连模式", Toast.LENGTH_SHORT).show()
-                }
-                renderAll()
-            }
-            .setNeutralButton("清空（纯局域网）") { _, _ ->
-                savedStore.saveRelayPrefs(PublicRelayPrefs("", ProtocolConstants.DEFAULT_RELAY_PORT, ""))
-                cloudOnlineHosts = emptyList()
-                lastMineRenderSignature = ""
-                renderAll()
-                Toast.makeText(this, "已清空服务器配置，当前为纯局域网模式", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("取消", null)
-            .show()
+            },
+            negativeLabel = "取消"
+        )
     }
 
     private fun connectDeviceDirect(

@@ -97,15 +97,14 @@ public sealed class HostAudioMuteController : IDisposable
 
                     if (!string.IsNullOrEmpty(virtualSinkId) && TrySetDefaultPlaybackDevice(virtualSinkId))
                     {
-                        // Verify switch actually took effect and ensure the virtual sink is unmuted!
+                        // Verify switch actually took effect and ensure the virtual sink is unmuted
+                        // (NEVER modify MasterVolumeLevelScalar on any device — preserve user's exact Windows volume!)
                         using var verify = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
                         if (string.Equals(verify.ID, virtualSinkId, StringComparison.OrdinalIgnoreCase))
                         {
                             try
                             {
                                 verify.AudioEndpointVolume.Mute = false;
-                                if (verify.AudioEndpointVolume.MasterVolumeLevelScalar < 0.5f)
-                                    verify.AudioEndpointVolume.MasterVolumeLevelScalar = 0.85f;
                             }
                             catch { }
 

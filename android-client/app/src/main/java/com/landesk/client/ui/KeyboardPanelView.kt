@@ -4,7 +4,6 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
-import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -586,28 +585,16 @@ class KeyboardPanelView(
             ShortcutEntry("F11", "切换全屏", modMask = 0, vkCode = HardwareInputMapper.VK_F11)
         )
 
-        val root = LinearLayout(context).apply {
-            orientation = VERTICAL
-            setPadding(context.dp(18), context.dp(12), context.dp(18), context.dp(8))
-        }
-        val info = TextView(context).apply {
-            text = "点击下方快捷键可快速添加或移除，长按列表可自定义组合键："
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#6B7280"))
-            setPadding(0, 0, 0, context.dp(10))
-        }
-        root.addView(info)
-
-        val scroll = ScrollView(context)
+        val p = ModernFlatDialog.palette(ModernDialogTheme.DARK)
         val listBox = LinearLayout(context).apply { orientation = VERTICAL }
 
         fun refreshDialogList() {
             listBox.removeAllViews()
             listBox.addView(TextView(context).apply {
-                text = "当前快捷键（点击移除）"
-                textSize = 12f
+                text = "当前键盘快捷键（支持点击改名或移除）"
+                textSize = 11.5f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#2F7CF6"))
+                setTextColor(Color.parseColor("#60A5FA"))
                 setPadding(0, 0, 0, context.dp(6))
             })
             val currentWrap = LinearLayout(context).apply { orientation = VERTICAL }
@@ -615,19 +602,56 @@ class KeyboardPanelView(
                 val row = LinearLayout(context).apply {
                     orientation = HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(context.dp(10), context.dp(7), context.dp(10), context.dp(7))
-                    background = context.roundedBg(Color.parseColor("#F3F4F6"), 8)
+                    setPadding(context.dp(12), context.dp(8), context.dp(8), context.dp(8))
+                    background = context.roundedBg(p.surfaceBg, 11, p.surfaceBorder)
                 }
-                row.addView(TextView(context).apply {
-                    text = "${item.keyTitle}   ·   ${item.label}"
+                val textCol = LinearLayout(context).apply { orientation = VERTICAL }
+                textCol.addView(TextView(context).apply {
+                    text = item.label
                     textSize = 13f
-                    setTextColor(Color.parseColor("#1F2937"))
-                }, LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(p.titleColor)
+                })
+                textCol.addView(TextView(context).apply {
+                    text = item.keyTitle
+                    textSize = 11f
+                    setTextColor(p.mutedColor)
+                })
+                row.addView(textCol, LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(TextView(context).apply {
+                    text = "改名"
+                    textSize = 11.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#60A5FA"))
+                    background = context.roundedBg(Color.parseColor("#1E3A5F"), 8)
+                    setPadding(context.dp(9), context.dp(4), context.dp(9), context.dp(4))
+                    setOnClickListener {
+                        ModernFlatDialog.showInput(
+                            context = context,
+                            theme = ModernDialogTheme.DARK,
+                            title = "修改快捷键名称",
+                            subtitle = item.keyTitle,
+                            icon = FlatIcon.EDIT_PEN,
+                            initialValue = item.label,
+                            positiveLabel = "保存"
+                        ) { newLabel ->
+                            val clean = newLabel.trim().take(8)
+                            if (clean.isNotEmpty()) {
+                                shortcuts[idx] = item.copy(label = clean)
+                                saveShortcuts()
+                                rebuildShortcutsGrid()
+                                refreshDialogList()
+                            }
+                        }
+                    }
+                }, LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = context.dp(6) })
                 row.addView(TextView(context).apply {
                     text = "移除"
-                    textSize = 12f
-                    setTextColor(Color.parseColor("#EF4444"))
-                    setPadding(context.dp(8), context.dp(2), context.dp(4), context.dp(2))
+                    textSize = 11.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#FCA5A5"))
+                    background = context.roundedBg(Color.parseColor("#3A1A20"), 8)
+                    setPadding(context.dp(9), context.dp(4), context.dp(9), context.dp(4))
                     setOnClickListener {
                         shortcuts.removeAt(idx)
                         saveShortcuts()
@@ -636,26 +660,26 @@ class KeyboardPanelView(
                     }
                 })
                 currentWrap.addView(row, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = context.dp(5)
+                    bottomMargin = context.dp(6)
                 })
             }
             listBox.addView(currentWrap)
 
-            val available = presetPool.filter { p -> shortcuts.none { it.keyTitle == p.keyTitle } }
+            val available = presetPool.filter { pr -> shortcuts.none { it.keyTitle == pr.keyTitle } }
             if (available.isNotEmpty()) {
                 listBox.addView(TextView(context).apply {
                     text = "常用扩展快捷键（点击添加）"
-                    textSize = 12f
+                    textSize = 11.5f
                     setTypeface(null, Typeface.BOLD)
-                    setTextColor(Color.parseColor("#059669"))
+                    setTextColor(Color.parseColor("#34D399"))
                     setPadding(0, context.dp(10), 0, context.dp(6))
                 })
                 for (preset in available) {
                     val row = LinearLayout(context).apply {
                         orientation = HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
-                        setPadding(context.dp(10), context.dp(7), context.dp(10), context.dp(7))
-                        background = context.roundedBg(Color.parseColor("#EFF6FF"), 8)
+                        setPadding(context.dp(12), context.dp(9), context.dp(12), context.dp(9))
+                        background = context.roundedBg(Color.parseColor("#182842"), 11, Color.parseColor("#2B4878"))
                         setOnClickListener {
                             shortcuts.add(preset)
                             saveShortcuts()
@@ -663,32 +687,41 @@ class KeyboardPanelView(
                             refreshDialogList()
                         }
                     }
+                    row.addView(
+                        FlatIconView(context, FlatIcon.PLUS, Color.parseColor("#60A5FA"), 1.9f),
+                        LayoutParams(context.dp(15), context.dp(15)).apply { marginEnd = context.dp(8) }
+                    )
                     row.addView(TextView(context).apply {
-                        text = "+ ${preset.keyTitle}  (${preset.label})"
+                        text = "${preset.label}  ·  ${preset.keyTitle}"
                         textSize = 13f
-                        setTextColor(Color.parseColor("#1D4ED8"))
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.parseColor("#93C5FD"))
                     })
                     listBox.addView(row, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        bottomMargin = context.dp(5)
+                        bottomMargin = context.dp(6)
                     })
                 }
             }
         }
         refreshDialogList()
-        scroll.addView(listBox)
-        root.addView(scroll, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.dp(230)))
 
-        AlertDialog.Builder(context)
-            .setTitle("编辑快捷键面板")
-            .setView(root)
-            .setNeutralButton("恢复默认") { _, _ ->
+        ModernFlatDialog.showCustom(
+            context = context,
+            theme = ModernDialogTheme.DARK,
+            title = "编辑快捷键面板",
+            subtitle = "点击改名可自定义显示名称，点击预设可一键加入",
+            icon = FlatIcon.KEYBOARD,
+            contentView = listBox,
+            neutralLabel = "恢复默认",
+            onNeutral = { dlg ->
                 shortcuts.clear()
                 shortcuts.addAll(defaultUuShortcuts())
                 saveShortcuts()
                 rebuildShortcutsGrid()
-            }
-            .setPositiveButton("完成", null)
-            .show()
+                dlg.dismiss()
+            },
+            positiveLabel = "完成"
+        )
     }
 
     private fun defaultUuShortcuts(): List<ShortcutEntry> = listOf(

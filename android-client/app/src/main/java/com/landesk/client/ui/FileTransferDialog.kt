@@ -67,28 +67,34 @@ class FileTransferDialog(
     private fun buildUi(): View {
         val root = LinearLayout(context).apply {
             orientation = VERTICAL
-            background = context.roundedBg(Color.parseColor("#F51B1F29"), 16, Color.parseColor("#3B4254"))
-            setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
+            background = context.roundedBg(Color.parseColor("#F5131824"), 20, Color.parseColor("#2B354A"))
+            setPadding(context.dp(16), context.dp(14), context.dp(16), context.dp(14))
         }
 
-        // Header bar
+        // Header bar (Unified Flat 2D icon badge + close button)
         val header = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        val iconBadge = FrameLayout(context).apply {
+            background = context.roundedBg(Color.parseColor("#1E3A5F"), 10)
+            addView(FlatIconView(context, FlatIcon.FILE_TRANSFER, Color.parseColor("#38BDF8"), 1.85f),
+                FrameLayout.LayoutParams(context.dp(18), context.dp(18), Gravity.CENTER))
+        }
+        header.addView(iconBadge, LinearLayout.LayoutParams(context.dp(34), context.dp(34)).apply { marginEnd = context.dp(10) })
         header.addView(TextView(context).apply {
-            text = "📁 双向文件传输 (批量 · 断点续传)"
+            text = "双向文件传输 · 批量断点续传"
             textSize = 15.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        header.addView(TextView(context).apply {
-            text = "✕"
-            textSize = 16f
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(context.dp(10), context.dp(4), context.dp(6), context.dp(4))
+        val closeBtn = FrameLayout(context).apply {
+            background = context.roundedBg(Color.parseColor("#1F2739"), 14)
+            addView(FlatIconView(context, FlatIcon.CLOSE_X, Color.parseColor("#CBD5E1"), 1.85f),
+                FrameLayout.LayoutParams(context.dp(14), context.dp(14), Gravity.CENTER))
             setOnClickListener { dismiss() }
-        })
+        }
+        header.addView(closeBtn, LinearLayout.LayoutParams(context.dp(28), context.dp(28)))
         root.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = context.dp(10)
         })
@@ -96,11 +102,11 @@ class FileTransferDialog(
         // Top Tabs: 发送到电脑 / 浏览并下载电脑文件
         val tabBar = LinearLayout(context).apply {
             orientation = HORIZONTAL
-            background = context.roundedBg(Color.parseColor("#262B37"), 10)
+            background = context.roundedBg(Color.parseColor("#1B2232"), 11, Color.parseColor("#2B354A"))
             setPadding(context.dp(3), context.dp(3), context.dp(3), context.dp(3))
         }
         btnTabUpload = TextView(context).apply {
-            text = "📤 发送到电脑 & 传输队列"
+            text = "发送到电脑 & 队列"
             textSize = 12.5f
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
@@ -108,7 +114,7 @@ class FileTransferDialog(
             setOnClickListener { switchTab(0) }
         }
         btnTabBrowse = TextView(context).apply {
-            text = "📥 浏览并下载电脑文件"
+            text = "浏览并下载电脑文件"
             textSize = 12.5f
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
@@ -292,7 +298,11 @@ class FileTransferDialog(
         val cnt = selectedDownloadPaths.size
         btnDownloadSelected.isEnabled = cnt > 0
         btnDownloadSelected.alpha = if (cnt > 0) 1f else 0.55f
-        btnDownloadSelected.text = if (cnt > 0) "⬇ 批量下载所选 $cnt 个文件到手机" else "勾选电脑文件后批量下载到手机"
+        btnDownloadSelected.text = if (cnt > 0) "批量下载所选 $cnt 个文件到手机" else "勾选电脑文件后批量下载到手机"
+    }
+
+    private fun stripLeadingEmoji(raw: String): String {
+        return raw.replace(Regex("^[\\p{So}\\p{Cn}\\uFE0F\\s]+"), "").trim().ifEmpty { raw }
     }
 
     private fun renderRemoteListing(listing: RemoteDirectoryListing) {
@@ -308,7 +318,7 @@ class FileTransferDialog(
 
         if (!listing.error.isNullOrBlank()) {
             remoteEntriesContainer.addView(TextView(context).apply {
-                text = "⚠ ${listing.error}"
+                text = listing.error
                 textSize = 12.5f
                 setTextColor(Color.parseColor("#FCA5A5"))
                 setPadding(context.dp(10), context.dp(12), context.dp(10), context.dp(12))
@@ -329,20 +339,21 @@ class FileTransferDialog(
             val row = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = context.roundedBg(Color.parseColor("#282E3C"), 9)
-                setPadding(context.dp(10), context.dp(8), context.dp(10), context.dp(8))
+                background = context.roundedBg(Color.parseColor("#1E2534"), 11, Color.parseColor("#2B354A"))
+                setPadding(context.dp(11), context.dp(9), context.dp(11), context.dp(9))
             }
             if (entry.isDir) {
+                row.addView(
+                    FlatIconView(context, FlatIcon.FOLDER_OPEN, Color.parseColor("#38BDF8"), 1.75f),
+                    LinearLayout.LayoutParams(context.dp(18), context.dp(18)).apply { marginEnd = context.dp(9) }
+                )
                 row.addView(TextView(context).apply {
-                    text = if (entry.name.startsWith("📁") || entry.name.startsWith("🖥") || entry.name.startsWith("⬇") || entry.name.startsWith("📄") || entry.name.startsWith("💽")) entry.name else "📁 ${entry.name}"
+                    text = stripLeadingEmoji(entry.name)
                     textSize = 13f
                     setTextColor(Color.WHITE)
                 }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                row.addView(TextView(context).apply {
-                    text = "进入 ›"
-                    textSize = 12f
-                    setTextColor(Color.parseColor("#60A5FA"))
-                })
+                row.addView(FlatIconView(context, FlatIcon.CHEVRON_RIGHT, Color.parseColor("#60A5FA"), 1.8f),
+                    LinearLayout.LayoutParams(context.dp(15), context.dp(15)))
                 row.setOnClickListener { manager.browseRemoteDirectory(entry.fullPath) }
             } else {
                 val cb = CheckBox(context).apply {
@@ -394,9 +405,14 @@ class FileTransferDialog(
             }
 
             val top = LinearLayout(context).apply { orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-            val dirIcon = if (t.direction == TransferDirection.UPLOAD) "📤" else "📥"
+            val dirIconType = if (t.direction == TransferDirection.UPLOAD) FlatIcon.UPLOAD_ARROW else FlatIcon.DOWNLOAD_ARROW
+            val dirTint = if (t.direction == TransferDirection.UPLOAD) Color.parseColor("#60A5FA") else Color.parseColor("#34D399")
+            top.addView(
+                FlatIconView(context, dirIconType, dirTint, 1.85f),
+                LinearLayout.LayoutParams(context.dp(15), context.dp(15)).apply { marginEnd = context.dp(7) }
+            )
             top.addView(TextView(context).apply {
-                text = "$dirIcon ${t.fileName}"
+                text = t.fileName
                 textSize = 12.5f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.WHITE)

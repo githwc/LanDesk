@@ -32,24 +32,27 @@ public static class PowerControlHelper
         }
         catch { }
 
-        try
+        // Fire broadcast monitor-on & idle-timer reset asynchronously so connecting to an already-awake PC
+        // NEVER stalls 100-400ms inside SendMessageTimeout(HWND_BROADCAST) during HELLO -> HELLO_ACK!
+        _ = Task.Run(() =>
         {
-            // Ask Windows power manager to turn monitor ON (-1) with 400ms timeout so hung windows never block!
-            SendMessageTimeout(HWND_BROADCAST, WM_SYSCOMMAND, (IntPtr)SC_MONITORPOWER, (IntPtr)(-1), SMTO_ABORTIFHUNG, 400, out _);
-        }
-        catch { }
-
-        try
-        {
-            // Synthesize a tiny zero-net mouse wiggle (1px right then 1px left) to reset Windows display idle timer
-            var inputs = new INPUT[]
+            try
             {
-                new() { type = 0, mi = new MOUSEINPUT { dx = 1, dy = 0, dwFlags = 0x0001 } },
-                new() { type = 0, mi = new MOUSEINPUT { dx = -1, dy = 0, dwFlags = 0x0001 } }
-            };
-            SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
-        }
-        catch { }
+                SendMessageTimeout(HWND_BROADCAST, WM_SYSCOMMAND, (IntPtr)SC_MONITORPOWER, (IntPtr)(-1), SMTO_ABORTIFHUNG, 300, out _);
+            }
+            catch { }
+
+            try
+            {
+                var inputs = new INPUT[]
+                {
+                    new() { type = 0, mi = new MOUSEINPUT { dx = 1, dy = 0, dwFlags = 0x0001 } },
+                    new() { type = 0, mi = new MOUSEINPUT { dx = -1, dy = 0, dwFlags = 0x0001 } }
+                };
+                SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+            }
+            catch { }
+        });
     }
 
     public static bool LockPc()

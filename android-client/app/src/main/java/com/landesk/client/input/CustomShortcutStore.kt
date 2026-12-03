@@ -152,7 +152,7 @@ class CustomShortcutStore(context: Context) {
                     out.add(
                         CustomShortcutItem(
                             id = o.optString("id", "custom_$i"),
-                            label = label.take(6),
+                            label = label.take(8),
                             modifiers = o.optInt("mods", 0) and 0x0F,
                             vk = o.optInt("vk", 0),
                             shortcutName = o.optString("sc", ""),

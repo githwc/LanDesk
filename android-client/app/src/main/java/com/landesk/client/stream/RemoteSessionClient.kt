@@ -93,7 +93,10 @@ class RemoteSessionClient(
     private val physicalRouteResolver: (() -> LivePhysicalRouteContext)? = null,
     private val renderedFramesConsumer: (() -> Int)? = null,
     private val initialHideRemoteCursorProvider: (() -> Boolean)? = null,
-    private val routeCacheStore: NetworkRouteCacheStore? = null
+    private val routeCacheStore: NetworkRouteCacheStore? = null,
+    private val initialStreamPriority: String = "quality",
+    private val initialFpsPriorityFloor: Int = 60,
+    private val autoUnlockPasswordProvider: (() -> String?)? = null
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
@@ -219,7 +222,12 @@ class RemoteSessionClient(
         muteHostAudio: Boolean? = null,
         matchClientWidth: Int? = null,
         matchClientHeight: Int? = null,
-        restoreDisplayMode: Boolean? = null
+        restoreDisplayMode: Boolean? = null,
+        streamPriority: String? = null,
+        fpsPriorityFloor: Int? = null,
+        autoUnlockPassword: String? = null,
+        autoUnlockNow: Boolean? = null,
+        saveAutoUnlockOnHost: Boolean? = null
     ) {
         if (!isAuthenticated) return
         bitrateKbps?.let { currentTargetBitrateKbps = it }
@@ -241,6 +249,16 @@ class RemoteSessionClient(
         matchClientWidth?.let { j.put("matchClientWidth", it) }
         matchClientHeight?.let { j.put("matchClientHeight", it) }
         restoreDisplayMode?.let { j.put("restoreDisplayMode", it) }
+        streamPriority?.let { j.put("streamPriority", it) }
+        fpsPriorityFloor?.let { j.put("fpsPriorityFloor", it) }
+        autoUnlockPassword?.let { j.put("autoUnlockPassword", it) }
+        autoUnlockNow?.let { j.put("autoUnlockNow", it) }
+        saveAutoUnlockOnHost?.let { j.put("saveAutoUnlockOnHost", it) }
+        // Log config update with password strictly redacted!
+        val safeLogJson = JSONObject(j.toString()).apply {
+            if (has("autoUnlockPassword")) put("autoUnlockPassword", "***")
+        }
+        StreamPerfLogger.logEvent("CONFIG", safeLogJson.toString())
         enqueuePacket(PacketType.STREAM_CONFIG, j.toString().toByteArray(Charsets.UTF_8))
     }
 
@@ -278,8 +296,16 @@ class RemoteSessionClient(
                 attempt = 0
             }
 
-            // Auto-reconnect across Wi-Fi dips AND live Wi-Fi <-> 5G seamless failover!
-            val canRetry = everConnected &&
+            // Auto-reconnect across Wi-Fi dips AND live Wi-Fi <-> 5G seamless failover,
+            // PLUS 1 silent fast recovery retry if an initial pre-auth P2P/cached-route handshake drops!
+            val allowInitialRecovery = !everConnected &&
+                attempt == 0 &&
+                sessionType == "personal" &&
+                !outcome.fatalReject &&
+                !userRequestedDisconnect.get() &&
+                running.get()
+
+            val canRetry = (everConnected || allowInitialRecovery) &&
                 sessionType == "personal" &&
                 !outcome.fatalReject &&
                 !userRequestedDisconnect.get() &&
@@ -288,14 +314,31 @@ class RemoteSessionClient(
 
             if (!canRetry) break
 
+            if (allowInitialRecovery) {
+                // Invalidate stale cached route before silent retry so full waterfall can also recover cleanly
+                val dev = targetDeviceId?.trim() ?: ""
+                if (dev.isNotEmpty() && !dev.startsWith("tcp-", ignoreCase = true)) {
+                    routeCacheStore?.invalidate(dev)
+                }
+            }
+
             attempt++
             val backoffMs = when {
+                allowInitialRecovery -> 150L
                 attempt <= 2 -> 1000L
                 attempt <= 5 -> 1800L
                 else -> 2600L
             }
             mainHandler.post {
-                listener.onStatusChanged(ConnectionStatus.RECONNECTING, "网络波动/切换，正在智能重连 ($attempt/$maxRetries)...")
+                val msg = if (allowInitialRecovery) {
+                    "直连握手波动，正在极速重连..."
+                } else {
+                    "网络波动/切换，正在智能重连 ($attempt/$maxRetries)..."
+                }
+                listener.onStatusChanged(
+                    if (allowInitialRecovery) ConnectionStatus.CONNECTING else ConnectionStatus.RECONNECTING,
+                    msg
+                )
             }
             try {
                 Thread.sleep(backoffMs)
@@ -449,6 +492,13 @@ class RemoteSessionClient(
                 }
             }
             transport = t
+            StreamPerfLogger.logEvent(
+                "ROUTE",
+                "attempt=$attempt mode=$activeModeLabel transport=${t.transportName} ep=${t.endpointLabel} " +
+                    "relayed=$isRelayedConnection net=$liveNetworkLabel localIp=$liveLocalIp vpn=${physRoute?.vpnActive} " +
+                    "cached=${cachedRoute?.tier ?: "none"} detail=[${t.transportDetail}] fb=$activeFallbackReason",
+                forceFlush = true
+            )
 
             val attemptAlive = AtomicBoolean(true)
             writerThread = Thread({
@@ -473,18 +523,34 @@ class RemoteSessionClient(
                 put("audioEnabled", audioEnabled)
                 put("transportMode", if (isRelayedConnection) "relay" else "lan")
                 put("sessionType", sessionType)
+                put("streamPriority", initialStreamPriority)
+                put("fpsPriorityFloor", initialFpsPriorityFloor)
                 if (initialHideRemoteCursorProvider?.invoke() == true) put("hideRemoteCursor", true)
+                if (sessionType == "personal") {
+                    val autoPwd = autoUnlockPasswordProvider?.invoke()
+                    if (!autoPwd.isNullOrEmpty()) {
+                        put("autoUnlockPassword", autoPwd)
+                        put("saveAutoUnlockOnHost", true)
+                    }
+                }
                 if (!latestPin.isNullOrBlank()) put("directPin", latestPin!!.trim())
                 if (!assistCode.isNullOrBlank()) put("assistCode", assistCode.trim())
                 if (!targetDeviceId.isNullOrBlank()) put("targetDeviceId", targetDeviceId.trim())
             }
+            StreamPerfLogger.logEvent(
+                "HELLO",
+                "codec=$preferredCodec maxW=$effectiveMaxWidth fps=$effectiveFps br=${effectiveBitrateKbps}k " +
+                    "prio=$initialStreamPriority floor=$initialFpsPriorityFloor audio=$audioEnabled mode=${if (isRelayedConnection) "relay" else "lan"}"
+            )
             enqueuePacket(PacketType.HELLO, helloJson.toString().toByteArray(Charsets.UTF_8))
 
-            val dis = DataInputStream(BufferedInputStream(t.inputStream, 262144))
+            val dis = DataInputStream(BufferedInputStream(t.inputStream, 524288))
             var framesInWindow = 0
             var bytesInWindow = 0L
             var statWindowStart = System.currentTimeMillis()
             var lastVideoSeq = -1
+            var lastVideoRxNs = 0L
+            var lastPcTsMs = -1L
             var droppedInWindow = 0
             var expectedInWindow = 0
             val lastRxMs = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
@@ -516,6 +582,15 @@ class RemoteSessionClient(
                             lastCodecLabel = ack.codec.uppercase()
                             lastWidth = ack.videoWidth
                             lastHeight = ack.videoHeight
+                            StreamPerfLogger.logEvent(
+                                "H_ACK",
+                                "host=${ack.hostName} hostVer=${ack.hostVersion.ifEmpty { "<6.3" }} res=${ack.videoWidth}x${ack.videoHeight} fps=${ack.fps} codec=${ack.codec} " +
+                                    "enc=[${ack.encoderName.ifEmpty { "?" }}] cap=[${ack.captureBackend.ifEmpty { "?" }}] " +
+                                    "elev=${ack.isElevated} gpu=${ack.capabilities?.gpuName ?: "?"} maxHz=${ack.capabilities?.maxRefreshHz ?: 0} " +
+                                    "gpus=[${ack.hardwareGpus.joinToString(",")}] bgEnc=[${ack.backgroundVideoEncoders.joinToString(",")}] " +
+                                    "displays=${ack.displays.size} activeDisp=${ack.activeDisplayId}",
+                                forceFlush = true
+                            )
                             mainHandler.post {
                                 listener.onStatusChanged(ConnectionStatus.CONNECTED, "已连接 ${ack.hostName}")
                                 listener.onConnected(ack)
@@ -564,11 +639,15 @@ class RemoteSessionClient(
 
                             // Sequence-based loss calculation (pkt.aux holds 16-bit frame seq)
                             val seq = pkt.aux
+                            var seqDroppedNow = 0
                             if (lastVideoSeq >= 0) {
                                 val delta = (seq - lastVideoSeq) and 0xFFFF
                                 if (delta in 1..1000) {
                                     expectedInWindow += delta
-                                    if (delta > 1) droppedInWindow += (delta - 1)
+                                    if (delta > 1) {
+                                        seqDroppedNow = delta - 1
+                                        droppedInWindow += seqDroppedNow
+                                    }
                                 } else {
                                     expectedInWindow++
                                 }
@@ -576,6 +655,14 @@ class RemoteSessionClient(
                                 expectedInWindow++
                             }
                             lastVideoSeq = seq
+
+                            val rxNowNs = System.nanoTime()
+                            val rxGapMs = if (lastVideoRxNs > 0L) (rxNowNs - lastVideoRxNs) / 1_000_000L else -1L
+                            lastVideoRxNs = rxNowNs
+                            val pcTsDeltaMs = if (lastPcTsMs >= 0L) ((pkt.timestampMs - lastPcTsMs) and 0xFFFFFFFFL) else -1L
+                            lastPcTsMs = pkt.timestampMs
+                            val isKf = (flags and ProtocolConstants.VIDEO_FLAG_KEYFRAME) != 0
+                            StreamPerfLogger.recordNetFrame(pkt.payload.size, isKf, seqDroppedNow, rxGapMs, pcTsDeltaMs)
 
                             lastWidth = w
                             lastHeight = h
@@ -592,12 +679,22 @@ class RemoteSessionClient(
                             val elapsed = now - statWindowStart
                             if (elapsed >= 1000 && authenticated) {
                                 val rendered = renderedFramesConsumer?.invoke() ?: -1
-                                val effectiveFrames = if (rendered > 0) rendered else framesInWindow
+                                // Honest real-playback FPS: when hardware decoder counter is attached, NEVER substitute
+                                // raw network packet count when decoder actually rendered 0/low frames!
+                                val effectiveFrames = if (rendered >= 0) rendered else framesInWindow
                                 val fps = effectiveFrames * 1000f / elapsed
                                 val mbps = bytesInWindow * 8f / (elapsed * 1000f)
                                 val frmMs = if (fps > 0.5f) (1000f / fps).toInt() else 0
                                 val lossPct = if (expectedInWindow > 0) (droppedInWindow * 100f / expectedInWindow).coerceIn(0f, 100f) else 0f
                                 val durSec = ((now - sessionStartMs) / 1000L).coerceAtLeast(0L)
+                                StreamPerfLogger.flushSecondSummary(
+                                    elapsedMs = elapsed,
+                                    resolutionLabel = "${lastWidth}x${lastHeight}",
+                                    codecLabel = lastCodecLabel,
+                                    modeLabel = activeModeLabel,
+                                    targetBitrateMbps = currentTargetBitrateKbps / 1000f,
+                                    hudFps = fps
+                                )
                                 val stats = StreamStats(
                                     durationSec = durSec,
                                     connectionModeLabel = activeModeLabel,
@@ -628,6 +725,7 @@ class RemoteSessionClient(
 
                     PacketType.AUDIO_FRAME -> {
                         if (pkt.payload.size > 8) {
+                            StreamPerfLogger.recordAudioPacket()
                             val bb = ByteBuffer.wrap(pkt.payload, 0, 8).order(ByteOrder.BIG_ENDIAN)
                             val sr = bb.int
                             val ch = bb.get().toInt() and 0xFF
@@ -652,20 +750,25 @@ class RemoteSessionClient(
 
                     PacketType.HOST_NOTICE -> {
                         val msg = String(pkt.payload, Charsets.UTF_8)
-                        if (msg.isNotBlank()) mainHandler.post { listener.onHostNotice(msg) }
+                        if (msg.isNotBlank()) {
+                            StreamPerfLogger.logEvent("NOTICE", msg)
+                            mainHandler.post { listener.onHostNotice(msg) }
+                        }
                     }
 
                     PacketType.CURSOR_SHAPE -> {
                         if (pkt.payload.size >= 10) {
+                            StreamPerfLogger.recordCursorShapePacket()
                             val bb = ByteBuffer.wrap(pkt.payload, 0, 10).order(ByteOrder.BIG_ENDIAN)
                             val cw = bb.short.toInt() and 0xFFFF
                             val ch = bb.short.toInt() and 0xFFFF
                             val hotX = bb.short.toInt() and 0xFFFF
                             val hotY = bb.short.toInt() and 0xFFFF
                             val vis = bb.get().toInt() != 0
-                            // byte 9 is format (1 = PNG)
+                            val fmtFlags = bb.get().toInt() and 0xFF
+                            val relativeMode = !vis || (fmtFlags and ProtocolConstants.CURSOR_FLAG_RELATIVE_MOUSE) != 0
                             val png = if (pkt.payload.size > 10) pkt.payload.copyOfRange(10, pkt.payload.size) else ByteArray(0)
-                            val shape = CursorShapeData(cw, ch, hotX, hotY, vis, png)
+                            val shape = CursorShapeData(cw, ch, hotX, hotY, vis, png, relativeMode)
                             mainHandler.post { listener.onCursorShapeUpdated(shape) }
                         }
                     }
@@ -689,6 +792,7 @@ class RemoteSessionClient(
                         if (pkt.payload.size >= 8) {
                             val sent = ByteBuffer.wrap(pkt.payload, 0, 8).order(ByteOrder.BIG_ENDIAN).long
                             lastRttMs = (System.currentTimeMillis() - sent).toInt().coerceIn(0, 9999)
+                            StreamPerfLogger.setLatestRtt(lastRttMs)
                         }
                     }
 
@@ -708,7 +812,9 @@ class RemoteSessionClient(
             if (running.get() && !userRequestedDisconnect.get()) {
                 disconnectReason = "连接失败: ${e.message ?: "无法连接到 $host:$port"}"
             }
+            StreamPerfLogger.logEvent("ERR", "attempt=$attempt exception=${e.javaClass.simpleName}: ${e.message}")
         } finally {
+            StreamPerfLogger.logEvent("ATTEMPT", "end attempt=$attempt auth=$authenticated fatal=$fatalReject reason=$disconnectReason", forceFlush = true)
             isAuthenticated = false
             pingThread?.interrupt()
             writerThread?.interrupt()

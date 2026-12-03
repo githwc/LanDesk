@@ -14,7 +14,7 @@ public static class ProtocolConstants
     public const int DefaultDiscoveryPort = 21119;
     public const int DefaultRelayPort = 18443;
 
-    // Optional self-hosted WAN signaling / relay server (blank by default -> pure LAN direct mode!)
+    // Built-in silent background online presence & direct-first relay service
     public const string BuiltInRelayHost = "";
     public const int BuiltInRelayPort = 18443;
     public const string BuiltInRelayToken = "";
@@ -277,7 +277,7 @@ public sealed class DiscoveryHostDto
     public int ScreenHeight { get; set; }
     public int MonitorCount { get; set; } = 1;
     public bool RequiresPin { get; set; } = false;
-    public string Version { get; set; } = "5.4.0";
+    public string Version { get; set; } = "6.3.0";
 }
 
 public sealed class DisplayInfoDto
@@ -307,6 +307,10 @@ public sealed class HelloDto
     public string? AssistCode { get; set; }
     public string? TargetDeviceId { get; set; }
     public bool HideRemoteCursor { get; set; }
+    public string? StreamPriority { get; set; } // "quality" (default) | "fps"
+    public int? FpsPriorityFloor { get; set; } // target minimum FPS when StreamPriority == "fps" (e.g. 60)
+    public string? AutoUnlockPassword { get; set; } // optional Windows login PIN/password for personal sessions
+    public bool? SaveAutoUnlockOnHost { get; set; } // when true, securely persists credential via DPAPI on PC host
 }
 
 public sealed class HostCapabilitiesDto
@@ -351,6 +355,12 @@ public sealed class HelloAckDto
     public bool ViewOnlyGranted { get; set; }
     public bool ClipboardGranted { get; set; } = true;
     public HostCapabilitiesDto? Capabilities { get; set; }
+    // v6.3.0 Host diagnostics telemetry (100% additive & backward-compatible)
+    public string? HostVersion { get; set; }
+    public string? EncoderName { get; set; }
+    public string? CaptureBackend { get; set; }
+    public List<string>? HardwareGpus { get; set; }
+    public List<string>? BackgroundVideoEncoders { get; set; }
 }
 
 public sealed class AuthResponseDto
@@ -377,6 +387,11 @@ public sealed class StreamConfigDto
     public int? MatchClientWidth { get; set; }
     public int? MatchClientHeight { get; set; }
     public bool? RestoreDisplayMode { get; set; }
+    public string? StreamPriority { get; set; } // "quality" | "fps"
+    public int? FpsPriorityFloor { get; set; }
+    public string? AutoUnlockPassword { get; set; }
+    public bool? AutoUnlockNow { get; set; }
+    public bool? SaveAutoUnlockOnHost { get; set; }
 }
 
 public sealed class ShortcutDto
@@ -390,5 +405,5 @@ public sealed class RelayConfigDto
     public string ServerHost { get; set; } = ProtocolConstants.BuiltInRelayHost;
     public int ServerPort { get; set; } = ProtocolConstants.BuiltInRelayPort;
     public string SecretKey { get; set; } = ProtocolConstants.BuiltInRelayToken;
-    public bool AllowRelayData { get; set; } = false;
+    public bool AllowRelayData { get; set; } = false; // Optional self-hosted relay (disabled by default in open-source LAN mode)
 }

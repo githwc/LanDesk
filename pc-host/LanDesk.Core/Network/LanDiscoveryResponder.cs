@@ -13,7 +13,7 @@ namespace LanDesk.Core.Network;
 /// and router broadcast filtering:
 ///   1) Explicitly binds per-NIC UDP sockets to each physical LAN IPv4 (bypassing Clash Meta 198.18.x.x default route!)
 ///   2) Joins UDP Multicast group 239.255.211.19:21119 on every physical LAN interface (LocalSend-style)
-///   3) Sends periodic beacons to BOTH directed subnet broadcast (e.g. 192.168.31.255), 255.255.255.255, and multicast
+///   3) Sends periodic beacons to BOTH directed subnet broadcast (e.g. 192.168.1.255), 255.255.255.255, and multicast
 ///   4) Also builds DiscoveryHostDto for TCP 21118 DiscoveryQuery probes (works even if router drops all UDP!)
 /// </summary>
 public sealed class LanDiscoveryResponder : IDisposable
@@ -101,7 +101,7 @@ public sealed class LanDiscoveryResponder : IDisposable
             ScreenHeight = active.Height,
             MonitorCount = displays.Count,
             RequiresPin = _settings.RequirePin,
-            Version = "5.9.0"
+            Version = "6.3.0"
         };
     }
 
@@ -206,7 +206,7 @@ public sealed class LanDiscoveryResponder : IDisposable
 
                 var payload = JsonSerializer.SerializeToUtf8Bytes(BuildHostDto(iface.IpAddress), PacketCodec.JsonOptions);
 
-                // 1) Subnet directed broadcast (e.g., 192.168.31.255:21119)
+                // 1) Subnet directed broadcast (e.g., 192.168.1.255:21119)
                 try { await nicSender.SendAsync(payload, payload.Length, new IPEndPoint(iface.BroadcastAddress, _settings.DiscoveryPort)).ConfigureAwait(false); } catch { }
 
                 // 2) Limited broadcast forced out this physical NIC (255.255.255.255:21119)

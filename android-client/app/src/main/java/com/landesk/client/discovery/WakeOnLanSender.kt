@@ -11,7 +11,7 @@ import java.net.InetAddress
  * Standard Wake-on-LAN (WOL 局域网远程开机) Magic Packet builder & multi-broadcast sender:
  * - Builds IEEE 802.3 standard 102-byte Magic Packet (6×0xFF + 16×6-byte target MAC)
  * - Broadcasts bursts to UDP ports 9 & 7 over both 255.255.255.255 and subnet directed broadcasts
- *   (e.g. 192.168.31.255) so routers & physical NICs wake sleeping/shutdown PCs reliably.
+ *   (e.g. 192.168.1.255) so routers & physical NICs wake sleeping/shutdown PCs reliably.
  */
 object WakeOnLanSender {
 

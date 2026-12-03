@@ -14,7 +14,7 @@ namespace LanDesk.Core.Protocol;
 /// - 20-byte Big-Endian header + 1200-byte MTU-safe chunks (zero IPv6/5G fragmentation).
 /// - 64-bit Selective ACK (SACK) + sub-RTT Fast-Retransmit + CUBIC-style dynamic cwnd (64..480 packets)
 ///   sustaining 100-200+ Mbps over 5G / public IPv6 &amp; IPv4 UDP NAT hole-punched links!
-/// - Zero media traffic through Self-Hosted Relay server!
+/// - Zero media traffic through Self-Hosted relay server!
 /// - Built-in bidirectional simultaneous UDP hole puncher supporting IPv6 SPI firewalls AND
 ///   symmetric-to-cone IPv4 NAT (learns real observed peer source port dynamically on valid PUNCH_SYN).
 /// </summary>
@@ -272,28 +272,31 @@ public static class UdpP2pPuncher
                 {
                     try
                     {
-                        // Phase 1a: If known Symmetric NAT4, wait 35ms (1 one-way hop) so phone's pre-opened NIO SYN wave opens CGNAT holes first!
+                        // Phase 1a: If known Symmetric NAT4, wait 12ms (1 hop) so phone's pre-opened NIO SYN wave opens CGNAT holes first!
                         if (!knownSymmetric)
                         {
                             await Task.Delay(120, pCt).ConfigureAwait(false);
                         }
                         else if (isWideStride)
                         {
-                            await Task.Delay(35, pCt).ConfigureAwait(false);
+                            await Task.Delay(12, pCt).ConfigureAwait(false);
                         }
                         if (pCt.IsCancellationRequested || winnerTcs.Task.IsCompleted) return;
 
-                        // Phase 1b: Sequential stride + multi-bucket stride (handles BOTH small-stride d=1..64 AND large-stride d=~1990!)
-                        var predictedPorts = BuildSequentialPredictedPorts(basePort, delta, secondPort);
+                        // Phase 1b: For narrow/unknown NAT4 run full sequential prediction; for wide-stride random CGNAT
+                        // (e.g. China Mobile d=12392), probe just basePort±2 first and jump straight into Turbo Pigeonhole Comb!
+                        var predictedPorts = isWideStride
+                            ? BuildWideStrideQuickNeighbors(basePort, secondPort)
+                            : BuildSequentialPredictedPorts(basePort, delta, secondPort);
                         int pBurst = 0;
                         foreach (int port in predictedPorts)
                         {
                             if (pCt.IsCancellationRequested || winnerTcs.Task.IsCompleted) return;
                             try { await sock.SendToAsync(synPkt, SocketFlags.None, new IPEndPoint(targetIp, port), pCt).ConfigureAwait(false); } catch { }
-                            if (++pBurst >= 48)
+                            if (++pBurst >= 64)
                             {
                                 pBurst = 0;
-                                await Task.Delay(8, pCt).ConfigureAwait(false);
+                                await Task.Delay(5, pCt).ConfigureAwait(false);
                             }
                         }
 
@@ -308,8 +311,8 @@ public static class UdpP2pPuncher
                             }
                         }
 
-                        // Phase 2: Turbo Wide-Spectrum Pigeonhole Comb (step=80 across ALL 1024..65535 -> 806 ports in ~165ms!)
-                        //          + Full-Range Birthday Random Fill (~225ms) + Fast Comb Re-sweep!
+                        // Phase 2: Turbo Wide-Spectrum Pigeonhole Comb (step=80 across ALL 1024..65535 -> 806 ports in ~65ms!)
+                        //          + Full-Range Birthday Random Fill (~110ms) + Fast Comb Re-sweep!
                         if (!knownSymmetric)
                         {
                             await Task.Delay(180, pCt).ConfigureAwait(false);
@@ -321,43 +324,43 @@ public static class UdpP2pPuncher
                             var combPorts = BuildPigeonholeCombPorts(basePort, step: 80, alreadyPredicted: predictedPorts);
                             var randomFill = BuildWideBirthdayPorts(basePort, totalCount: Math.Max(850, sprayCount), alreadyProbed: combPorts.Concat(predictedPorts).ToList(), seed: (int)tag);
 
-                            // Pass 1: Turbo Pigeonhole Comb across ALL 1024..65535 (806 ports in ~165ms -> ~80ms average hit!)
+                            // Pass 1: Turbo Pigeonhole Comb across ALL 1024..65535 (806 ports in ~65ms -> ~35ms average hit!)
                             int burst = 0;
                             foreach (int port in combPorts)
                             {
                                 if (pCt.IsCancellationRequested || winnerTcs.Task.IsCompleted) return;
                                 try { await sock.SendToAsync(synPkt, SocketFlags.None, new IPEndPoint(targetIp, port), pCt).ConfigureAwait(false); } catch { }
-                                if (++burst >= 48)
+                                if (++burst >= 64)
                                 {
                                     burst = 0;
-                                    await Task.Delay(10, pCt).ConfigureAwait(false);
+                                    await Task.Delay(5, pCt).ConfigureAwait(false);
                                 }
                             }
 
-                            // Pass 2: Full-range Birthday Random Fill (900+ unique ports in ~225ms)
+                            // Pass 2: Full-range Birthday Random Fill (900+ unique ports in ~115ms)
                             burst = 0;
                             foreach (int port in randomFill)
                             {
                                 if (pCt.IsCancellationRequested || winnerTcs.Task.IsCompleted) return;
                                 try { await sock.SendToAsync(synPkt, SocketFlags.None, new IPEndPoint(targetIp, port), pCt).ConfigureAwait(false); } catch { }
-                                if (++burst >= 48)
+                                if (++burst >= 64)
                                 {
                                     burst = 0;
-                                    await Task.Delay(12, pCt).ConfigureAwait(false);
+                                    await Task.Delay(8, pCt).ConfigureAwait(false);
                                 }
                             }
 
                             // Pass 3: Fast Comb Re-sweep in case any Wi-Fi packet dropped during Pass 1
-                            await Task.Delay(60, pCt).ConfigureAwait(false);
+                            await Task.Delay(40, pCt).ConfigureAwait(false);
                             burst = 0;
                             foreach (int port in combPorts)
                             {
                                 if (pCt.IsCancellationRequested || winnerTcs.Task.IsCompleted) return;
                                 try { await sock.SendToAsync(synPkt, SocketFlags.None, new IPEndPoint(targetIp, port), pCt).ConfigureAwait(false); } catch { }
-                                if (++burst >= 48)
+                                if (++burst >= 64)
                                 {
                                     burst = 0;
-                                    await Task.Delay(12, pCt).ConfigureAwait(false);
+                                    await Task.Delay(8, pCt).ConfigureAwait(false);
                                 }
                             }
                         }
@@ -428,7 +431,7 @@ public static class UdpP2pPuncher
             {
                 var winner = winnerTcs.Task.Result;
                 punchCts.Cancel();
-                try { await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromMilliseconds(260)); } catch { }
+                // Close losing sockets FIRST so their pending ReceiveFromAsync tasks abort in <1ms (zero 260ms stall!)
                 foreach (var s in allSockets)
                 {
                     if (!ReferenceEquals(s, winner.Socket))
@@ -436,18 +439,41 @@ public static class UdpP2pPuncher
                         try { s.Close(); s.Dispose(); } catch { }
                     }
                 }
+                try { await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromMilliseconds(60)); } catch { }
                 return winner;
             }
         }
         catch { }
 
         punchCts.Cancel();
-        try { await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromMilliseconds(260)); } catch { }
         foreach (var s in extraSockets)
         {
             try { s.Close(); s.Dispose(); } catch { }
         }
+        try { await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromMilliseconds(120)); } catch { }
         return null;
+    }
+
+    internal static List<int> BuildWideStrideQuickNeighbors(int basePort, int? secondPort = null)
+    {
+        var list = new List<int>(16);
+        var seen = new HashSet<int> { basePort };
+        void AddPort(int p)
+        {
+            if (p >= 1024 && p <= 65535 && seen.Add(p)) list.Add(p);
+        }
+        for (int off = 1; off <= 2; off++)
+        {
+            AddPort(basePort + off);
+            AddPort(basePort - off);
+        }
+        if (secondPort.HasValue)
+        {
+            AddPort(secondPort.Value);
+            AddPort(secondPort.Value + 1);
+            AddPort(secondPort.Value - 1);
+        }
+        return list;
     }
 
     internal static List<int> BuildSequentialPredictedPorts(int basePort, int delta, int? secondPort = null)
@@ -595,12 +621,15 @@ public sealed class UdpP2pTransport : IRemoteTransport
     }
 
     private readonly Socket _socket;
-    private readonly IPEndPoint _remote;
+    private volatile IPEndPoint _remote;
     private readonly uint _sessionTag;
     private readonly byte[] _sessionTokenBytes;
     private readonly uint _localRole;
     private readonly ReliableUdpStream _stream;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
+    private volatile bool _hasReceivedData;
+    private int _startupConfirmCount;
+    private long _nextStartupConfirmMs = 15;
 
     // Sender state
     private readonly ConcurrentDictionary<uint, SentChunk> _sentUnacked = new();
@@ -641,7 +670,16 @@ public sealed class UdpP2pTransport : IRemoteTransport
     private readonly Random _dropRng = new(1337);
 
     public string TransportName { get; }
-    public string RemoteEndpointDescription { get; }
+    public string RemoteEndpointDescription
+    {
+        get
+        {
+            var r = _remote;
+            return r.AddressFamily == AddressFamily.InterNetworkV6
+                ? $"[{r.Address}]:{r.Port}"
+                : $"{r.Address}:{r.Port}";
+        }
+    }
     public Stream Stream => _stream;
     public bool IsConnected => !_closed;
     public long TotalRetransmits => Volatile.Read(ref _totalRetransmits);
@@ -662,9 +700,6 @@ public sealed class UdpP2pTransport : IRemoteTransport
 
         bool isV6 = remoteEndPoint.AddressFamily == AddressFamily.InterNetworkV6;
         TransportName = transportName ?? (isV6 ? "P2P-UDP-IPv6" : "P2P-UDP-IPv4");
-        RemoteEndpointDescription = isV6
-            ? $"[{remoteEndPoint.Address}]:{remoteEndPoint.Port}"
-            : $"{remoteEndPoint.Address}:{remoteEndPoint.Port}";
 
         try
         {
@@ -703,14 +738,14 @@ public sealed class UdpP2pTransport : IRemoteTransport
         _timerThread.Start();
     }
 
-    private void SendDatagramRaw(byte[] datagram, bool isData = false)
+    private void SendDatagramRaw(byte[] datagram, bool isData = false, IPEndPoint? targetOverride = null)
     {
         if (_closed) return;
         if (isData && SimulatedSendDropRate > 0.0 && _dropRng.NextDouble() < SimulatedSendDropRate)
             return;
         try
         {
-            _socket.SendTo(datagram, _remote);
+            _socket.SendTo(datagram, targetOverride ?? _remote);
             Volatile.Write(ref _lastTxPacketMs, _clock.ElapsedMilliseconds);
         }
         catch
@@ -801,7 +836,7 @@ public sealed class UdpP2pTransport : IRemoteTransport
     private void ReceiveLoop()
     {
         var buf = new byte[2048];
-        EndPoint anyEp = _remote.AddressFamily == AddressFamily.InterNetworkV6
+        var anyTemplate = _remote.AddressFamily == AddressFamily.InterNetworkV6
             ? new IPEndPoint(IPAddress.IPv6Any, 0)
             : new IPEndPoint(IPAddress.Any, 0);
 
@@ -809,40 +844,60 @@ public sealed class UdpP2pTransport : IRemoteTransport
         {
             try
             {
+                EndPoint anyEp = anyTemplate;
                 int n = _socket.ReceiveFrom(buf, ref anyEp);
                 if (n < UdpP2pWire.HeaderSize) continue;
                 if (!UdpP2pWire.TryParseHeader(buf.AsSpan(0, n), _sessionTag, out byte type, out _, out int plen, out uint seq, out ulong aux64))
                     continue;
 
+                var senderEp = anyEp as IPEndPoint;
                 Volatile.Write(ref _lastRxPacketMs, _clock.ElapsedMilliseconds);
 
                 switch (type)
                 {
                     case UdpP2pWire.TypeData:
+                        // Dynamic authenticated peer port roaming: eliminates 100% of multi-socket NAT4 split-port desync!
+                        if (senderEp != null && !senderEp.Equals(_remote))
+                            _remote = senderEp;
+                        _hasReceivedData = true;
                         if (plen > 0) HandleIncomingData(seq, buf.AsSpan(UdpP2pWire.HeaderSize, plen));
                         break;
 
                     case UdpP2pWire.TypeAck:
+                        if (senderEp != null && !senderEp.Equals(_remote))
+                            _remote = senderEp;
                         HandleIncomingAck(seq, aux64);
                         break;
 
                     case UdpP2pWire.TypePunchSyn:
-                        // Peer missed final PUNCH_ACK during punch race -> reply PUNCH_ACK immediately!
-                        if (plen == _sessionTokenBytes.Length && buf.AsSpan(UdpP2pWire.HeaderSize, plen).SequenceEqual(_sessionTokenBytes))
+                    case UdpP2pWire.TypePunchAck:
+                        // Peer missed final PUNCH_ACK during punch race (or another channel collided) ->
+                        // reply PUNCH_ACK directly to the actual observed senderEp AND keep _remote ready!
+                        if (seq != _localRole && plen == _sessionTokenBytes.Length &&
+                            buf.AsSpan(UdpP2pWire.HeaderSize, plen).SequenceEqual(_sessionTokenBytes))
                         {
+                            var replyTarget = senderEp ?? _remote;
+                            if (type == UdpP2pWire.TypePunchAck && !_hasReceivedData && senderEp != null)
+                                _remote = senderEp;
                             var ack = UdpP2pWire.BuildPacket(_sessionTag, UdpP2pWire.TypePunchAck, 0, _localRole, 0, _sessionTokenBytes);
-                            SendDatagramRaw(ack);
+                            SendDatagramRaw(ack, isData: false, targetOverride: replyTarget);
                         }
                         break;
 
                     case UdpP2pWire.TypeKeepAlive:
+                        if (senderEp != null && !senderEp.Equals(_remote))
+                            _remote = senderEp;
                         // Respond with lightweight ACK so peer's watchdog stays fresh
                         SendAckNow();
                         break;
 
                     case UdpP2pWire.TypeClose:
-                        CloseInternal(sendClosePacket: false);
-                        return;
+                        if (senderEp == null || senderEp.Equals(_remote))
+                        {
+                            CloseInternal(sendClosePacket: false);
+                            return;
+                        }
+                        break;
                 }
             }
             catch (SocketException)
@@ -1076,6 +1131,25 @@ public sealed class UdpP2pTransport : IRemoteTransport
                     }
                 }
                 if (anyRto) ApplyGentleCongestionBackoff(nowMs);
+
+                // 2b. Fast startup confirmation pulse before first HELLO/DATA arrives (eliminates 3.5s/7s wait if final PUNCH_ACK dropped!)
+                if (!_hasReceivedData && _startupConfirmCount < 8 && nowMs >= _nextStartupConfirmMs)
+                {
+                    _startupConfirmCount++;
+                    long nextGap = _startupConfirmCount switch
+                    {
+                        1 => 35,
+                        2 => 55,
+                        3 => 85,
+                        4 => 130,
+                        5 => 200,
+                        6 => 300,
+                        _ => 450
+                    };
+                    _nextStartupConfirmMs = nowMs + nextGap;
+                    var punchConfirm = UdpP2pWire.BuildPacket(_sessionTag, UdpP2pWire.TypePunchAck, 0, _localRole, 0, _sessionTokenBytes);
+                    SendDatagramRaw(punchConfirm);
+                }
 
                 // 3. NAT pinhole KeepAlive every 3.5s
                 if (nowMs - Volatile.Read(ref _lastTxPacketMs) >= 3500)

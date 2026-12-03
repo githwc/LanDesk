@@ -49,7 +49,20 @@ data class HostProfile(
     val muteHostAudio: Boolean = false,
     val matchClientResolution: Boolean = false,
     val virtualGamepadEnabled: Boolean = false,
-    val virtualGamepadAlpha: Float = 0.65f
+    val virtualGamepadAlpha: Float = 0.65f,
+    // v6.0.0: Quality vs FPS Priority + Adjustable Target FPS Floor
+    val streamPriority: String = "quality",         // "quality" | "fps"
+    val fpsPriorityFloor: Int = 60,                 // 24..144 target FPS floor when streamPriority == "fps"
+    // v6.0.0: Smart Fullscreen/Borderless 3D Game Mouse Auto-Adaptation
+    val gameMouseMode: String = "AUTO",             // "AUTO" | "RELATIVE" | "CURSOR"
+    val gameMouseSensitivity: Float = 1.0f,         // 0.30f .. 3.00f
+    // v6.0.0: Custom On-Screen Touch Key Mapping
+    val touchKeymapEnabled: Boolean = false,
+    val touchKeymapProfileId: String = "fps_default",
+    val touchKeymapAlpha: Float = 0.72f,
+    // v6.0.0: Boot / Lock Screen Auto-Unlock Password (saved locally per PC)
+    val autoUnlockEnabled: Boolean = false,
+    val autoUnlockPassword: String = ""
 )
 
 class PerHostProfileStore(context: Context) {
@@ -141,7 +154,18 @@ class PerHostProfileStore(context: Context) {
                 muteHostAudio = j.optBoolean("muteHostAudio", false),
                 matchClientResolution = j.optBoolean("matchClientResolution", false),
                 virtualGamepadEnabled = j.optBoolean("virtualGamepadEnabled", false),
-                virtualGamepadAlpha = j.optDouble("virtualGamepadAlpha", 0.65).toFloat().coerceIn(0.25f, 0.95f)
+                virtualGamepadAlpha = j.optDouble("virtualGamepadAlpha", 0.65).toFloat().coerceIn(0.25f, 0.95f),
+                streamPriority = if (j.optString("streamPriority", "quality").equals("fps", ignoreCase = true)) "fps" else "quality",
+                fpsPriorityFloor = j.optInt("fpsPriorityFloor", 60).coerceIn(24, 144),
+                gameMouseMode = j.optString("gameMouseMode", "AUTO").uppercase().let {
+                    if (it in setOf("AUTO", "RELATIVE", "CURSOR")) it else "AUTO"
+                },
+                gameMouseSensitivity = j.optDouble("gameMouseSensitivity", 1.0).toFloat().coerceIn(0.30f, 3.00f),
+                touchKeymapEnabled = j.optBoolean("touchKeymapEnabled", false),
+                touchKeymapProfileId = j.optString("touchKeymapProfileId", "fps_default").ifBlank { "fps_default" },
+                touchKeymapAlpha = j.optDouble("touchKeymapAlpha", 0.72).toFloat().coerceIn(0.25f, 0.95f),
+                autoUnlockEnabled = j.optBoolean("autoUnlockEnabled", false),
+                autoUnlockPassword = j.optString("autoUnlockPassword", "")
             )
         } catch (_: Exception) {
             HostProfile()
@@ -192,6 +216,15 @@ class PerHostProfileStore(context: Context) {
             put("matchClientResolution", profile.matchClientResolution)
             put("virtualGamepadEnabled", profile.virtualGamepadEnabled)
             put("virtualGamepadAlpha", profile.virtualGamepadAlpha.toDouble())
+            put("streamPriority", profile.streamPriority)
+            put("fpsPriorityFloor", profile.fpsPriorityFloor)
+            put("gameMouseMode", profile.gameMouseMode)
+            put("gameMouseSensitivity", profile.gameMouseSensitivity.toDouble())
+            put("touchKeymapEnabled", profile.touchKeymapEnabled)
+            put("touchKeymapProfileId", profile.touchKeymapProfileId)
+            put("touchKeymapAlpha", profile.touchKeymapAlpha.toDouble())
+            put("autoUnlockEnabled", profile.autoUnlockEnabled)
+            put("autoUnlockPassword", profile.autoUnlockPassword)
         }
         val raw = j.toString()
         val normId = normalizeId(deviceId)

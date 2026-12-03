@@ -37,6 +37,20 @@ public interface IVideoEncoder : IDisposable
     EncodedVideoPacket? TryFlushPendingOutput() => null;
 }
 
+/// <summary>
+/// Implemented by true 2-thread async zero-copy hardware GPU encoders (AMD Native AMF, NVIDIA NVENC MFT,
+/// Intel QSV MFT, Windows 11 DX12 Video Encoder MFT) so RemoteHostServer can decouple DXGI capture/submit
+/// from bitstream drain across ALL GPU vendors!
+/// </summary>
+public interface IAsyncPipelinedVideoEncoder : IVideoEncoder
+{
+    ID3D11Device? BoundD3DDevice { get; }
+    bool SupportsAsyncPipeline { get; }
+    int InFlightCount => 0;
+    bool SubmitFrameOnly(CapturedFrame frame, long timestamp100Ns, CancellationToken ct);
+    EncodedVideoPacket? WaitForNextEncodedPacket(CancellationToken ct);
+}
+
 internal static class MfCodecCommon
 {
     public static readonly Guid MFVideoFormat_H264 = new("34363248-0000-0010-8000-00AA00389B71");
@@ -247,10 +261,11 @@ internal static class MfCodecCommon
 /// Supports zero-copy D3D11 NV12 GPU textures AND both H.264 & HEVC (H.265) with ultra-low latency
 /// (1-4ms per frame on RX 7900 XTX instead of 50-150ms CPU encoding!).
 /// </summary>
-public sealed class HardwareMfVideoEncoder : IVideoEncoder
+public sealed class HardwareMfVideoEncoder : IAsyncPipelinedVideoEncoder
 {
     private readonly bool _useHevc;
     private readonly ID3D11Device? _externalD3D;
+    private readonly uint _preferredVendorId;
     private ID3D11Device? _ownedD3D;
     private IMFDXGIDeviceManager? _dxgiManager;
     private IMFActivate? _activate;
@@ -293,17 +308,20 @@ public sealed class HardwareMfVideoEncoder : IVideoEncoder
     public byte CodecId => _useHevc ? ProtocolConstants.VideoCodecHevc : ProtocolConstants.VideoCodecH264;
     public string CodecName => $"{(_useHevc ? "HEVC" : "H.264")} ({_friendlyName} GPU{(_d3dBound ? " Zero-Copy" : "")})";
     public bool PrefersGpuNv12 => _d3dBound;
+    public bool SupportsAsyncPipeline => _isAsync;
+    public ID3D11Device? BoundD3DDevice => _externalD3D;
     public int Width => _width;
     public int Height => _height;
 
     private readonly int _forceCandidateIndex;
 
-    public HardwareMfVideoEncoder(int width, int height, int fps, int bitrateKbps, bool useHevc = false, ID3D11Device? sharedD3D = null, int forceCandidateIndex = -1)
+    public HardwareMfVideoEncoder(int width, int height, int fps, int bitrateKbps, bool useHevc = false, ID3D11Device? sharedD3D = null, int forceCandidateIndex = -1, uint preferredVendorId = 0)
     {
         MfCodecCommon.EnsureMfStartup();
         _useHevc = useHevc;
         _externalD3D = sharedD3D;
         _forceCandidateIndex = forceCandidateIndex;
+        _preferredVendorId = preferredVendorId;
         Initialize(width, height, fps, bitrateKbps);
     }
 
@@ -348,13 +366,44 @@ public sealed class HardwareMfVideoEncoder : IVideoEncoder
                 string name = "";
                 try { name = act.GetString(MfCodecCommon.MFT_FRIENDLY_NAME_Attribute) ?? ""; } catch { }
 
-                // Prioritize native GPU vendor MFTs (AMD AMF, NVIDIA NVENC, Intel QSV, DX12)
-                int score = 10;
-                if (name.Contains("AMD", StringComparison.OrdinalIgnoreCase)) score = 100;
-                else if (name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) || name.Contains("NVENC", StringComparison.OrdinalIgnoreCase)) score = 100;
-                else if (name.Contains("Intel", StringComparison.OrdinalIgnoreCase) || name.Contains("Quick Sync", StringComparison.OrdinalIgnoreCase)) score = 95;
-                else if (name.Contains("DX12", StringComparison.OrdinalIgnoreCase)) score = 70;
-                else if (name.Contains("H264 Encoder MFT", StringComparison.OrdinalIgnoreCase)) score = 1; // avoid SW
+                // Match hardware encoder MFT strictly to the active display's GPU vendor (eliminates dual-GPU
+                // Ryzen+NVIDIA / Intel+NVIDIA iGPU hijack!) and promote Win11 DX12 HW Encoder for modern R550+ NVIDIA drivers!
+                bool isNvidia = name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) || name.Contains("NVENC", StringComparison.OrdinalIgnoreCase);
+                bool isAmd = name.Contains("AMD", StringComparison.OrdinalIgnoreCase);
+                bool isIntel = name.Contains("Intel", StringComparison.OrdinalIgnoreCase) || name.Contains("Quick Sync", StringComparison.OrdinalIgnoreCase);
+                bool isDx12 = name.Contains("DX12", StringComparison.OrdinalIgnoreCase) || name.Contains("D3D12", StringComparison.OrdinalIgnoreCase);
+                bool isSwMs = name.Equals("H264 Encoder MFT", StringComparison.OrdinalIgnoreCase) ||
+                              name.Contains("Microsoft H264", StringComparison.OrdinalIgnoreCase);
+
+                int score = 15;
+                if (isSwMs)
+                {
+                    score = 1; // software fallback only
+                }
+                else if (_preferredVendorId == 0x10DE) // Active display is NVIDIA
+                {
+                    if (isNvidia) score = 200;
+                    else if (isDx12) score = 150;
+                    else if (isIntel || isAmd) score = 20; // avoid secondary CPU iGPU!
+                }
+                else if (_preferredVendorId == 0x8086) // Active display is Intel
+                {
+                    if (isIntel) score = 200;
+                    else if (isDx12) score = 150;
+                    else if (isNvidia || isAmd) score = 40;
+                }
+                else if (_preferredVendorId == 0x1002) // Active display is AMD
+                {
+                    if (isAmd) score = 200;
+                    else if (isDx12) score = 150;
+                    else if (isNvidia || isIntel) score = 40;
+                }
+                else
+                {
+                    if (isNvidia || isAmd) score = 120;
+                    else if (isIntel) score = 110;
+                    else if (isDx12) score = 90;
+                }
 
                 candidates.Add((act, name, score));
             }
@@ -471,7 +520,7 @@ public sealed class HardwareMfVideoEncoder : IVideoEncoder
         MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncCommonMeanBitrate, (uint)Math.Max(500_000L, (long)safeBitrateBps * 7 / 10));
         MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncCommonMaxBitrate, safeBitrateBps);
         MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncMPVDefaultBPictureCount, 0u);
-        MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncMPVGOPSize, (uint)(_fps * 2));
+        MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncMPVGOPSize, (uint)(_fps * 30));
         MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncVideoMaxNumRefFrame, 1u);
         MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncCommonQualityVsSpeed, 0u); // 0 = fastest real-time GPU preset (4x faster on AMD AMF 4K!)
 
@@ -526,7 +575,7 @@ public sealed class HardwareMfVideoEncoder : IVideoEncoder
         MfCodecCommon.TrySetCodecBool(_codecApi, MfCodecCommon.CODECAPI_AVLowLatencyMode, true);
         MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncCommonMeanBitrate, safeBitrateBps);
         MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncMPVDefaultBPictureCount, 0u);
-        MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncMPVGOPSize, (uint)(_fps * 2));
+        MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncMPVGOPSize, (uint)(_fps * 30));
 
         var outInfo = _mft.GetOutputStreamInfo(0);
         _providesSamples = (outInfo.Flags & (int)(OutputStreamInfoFlags.OutputStreamProvidesSamples | OutputStreamInfoFlags.OutputStreamCanProvideSamples)) != 0;
@@ -612,6 +661,91 @@ public sealed class HardwareMfVideoEncoder : IVideoEncoder
     }
 
     public void RequestKeyframe() => _forceKeyframe = true;
+
+    public void UpdateDynamicBitrate(int newBitrateKbps)
+    {
+        if (_codecApi == null || _mft == null) return;
+        int clamped = Math.Clamp(newBitrateKbps, 1_500, 500_000);
+        if (Math.Abs(clamped - _bitrateKbps) < Math.Max(500, _bitrateKbps / 20)) return;
+        _bitrateKbps = clamped;
+        uint peakBps = (uint)Math.Min((long)clamped * 1000L, 500_000_000L);
+        uint meanBps = (uint)Math.Max(500_000L, (long)peakBps * 80L / 100L);
+        MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncCommonMeanBitrate, meanBps);
+        MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncCommonMaxBitrate, peakBps);
+    }
+
+    public bool SubmitFrameOnly(CapturedFrame frame, long timestamp100Ns, CancellationToken ct)
+    {
+        if (!_isAsync || _mft == null || ct.IsCancellationRequested) return false;
+        int maxInFlight = _fps >= 90 ? 4 : (_fps > 45 ? 2 : 1);
+        if (Volatile.Read(ref _inFlightFrames) >= maxInFlight)
+        {
+            if (!WaitNeedInput(12)) return false;
+        }
+        else if (!WaitNeedInput(25))
+        {
+            return false;
+        }
+
+        if (_forceKeyframe)
+        {
+            _forceKeyframe = false;
+            MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncVideoForceKeyFrame, 1u);
+        }
+
+        try
+        {
+            using var inSample = MediaFactory.MFCreateSample();
+            IMFMediaBuffer inBuffer;
+            if (frame.GpuNv12Texture != null && _d3dBound)
+            {
+                inBuffer = MediaFactory.MFCreateDXGISurfaceBuffer(MfCodecCommon.IID_ID3D11Texture2D, frame.GpuNv12Texture, 0, false);
+                using var buf2d = inBuffer.QueryInterface<IMF2DBuffer>();
+                inBuffer.CurrentLength = buf2d.ContiguousLength;
+            }
+            else if (frame.BgraData != null)
+            {
+                int nv12Size = _width * _height * 3 / 2;
+                if (_nv12Buffer == null || _nv12Buffer.Length != nv12Size)
+                    _nv12Buffer = new byte[nv12Size];
+                MfCodecCommon.ConvertBgraToNv12(frame.BgraData, _nv12Buffer, _width, _height);
+                inBuffer = MediaFactory.MFCreateMemoryBuffer(nv12Size);
+                inBuffer.Lock(out IntPtr dstPtr, out _, out _);
+                try { Marshal.Copy(_nv12Buffer, 0, dstPtr, nv12Size); }
+                finally { inBuffer.Unlock(); }
+                inBuffer.CurrentLength = nv12Size;
+            }
+            else
+            {
+                return false;
+            }
+
+            using (inBuffer)
+            {
+                inSample.AddBuffer(inBuffer);
+                inSample.SampleTime = _frameIndex * _frameDuration100Ns;
+                inSample.SampleDuration = _frameDuration100Ns;
+                _frameIndex++;
+                _mft.ProcessInput(0, inSample, 0);
+                Interlocked.Increment(ref _inFlightFrames);
+                return true;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public EncodedVideoPacket? WaitForNextEncodedPacket(CancellationToken ct)
+    {
+        if (!_isAsync || _mft == null || ct.IsCancellationRequested) return null;
+        if (!WaitHaveOutput(10)) return null;
+        var pkt = TryDrainOutputSample();
+        if (pkt != null && Interlocked.Decrement(ref _inFlightFrames) < 0)
+            Interlocked.Exchange(ref _inFlightFrames, 0);
+        return pkt;
+    }
 
     public EncodedVideoPacket? EncodeFrame(CapturedFrame frame, long timestamp100Ns)
     {
@@ -925,7 +1059,7 @@ public sealed class MediaFoundationH264Encoder : IVideoEncoder
         MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncCommonRateControlMode, 0u);
         MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncCommonMeanBitrate, safeBitrateBps);
         MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncMPVDefaultBPictureCount, 0u);
-        MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncMPVGOPSize, (uint)(_fps * 2));
+        MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncMPVGOPSize, (uint)(_fps * 30));
         MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncCommonQualityVsSpeed, 20u);
         MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncNumWorkerThreads, (uint)Math.Clamp(Environment.ProcessorCount, 2, 16));
 
@@ -981,7 +1115,7 @@ public sealed class MediaFoundationH264Encoder : IVideoEncoder
         MfCodecCommon.TrySetCodecBool(_codecApi, MfCodecCommon.CODECAPI_AVLowLatencyMode, true);
         MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncCommonMeanBitrate, safeBitrateBps);
         MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncMPVDefaultBPictureCount, 0u);
-        MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncMPVGOPSize, (uint)(_fps * 2));
+        MfCodecCommon.TrySetCodecUInt32(_codecApi, MfCodecCommon.CODECAPI_AVEncMPVGOPSize, (uint)(_fps * 30));
 
         var outInfo = _mft.GetOutputStreamInfo(0);
         _providesSamples = (outInfo.Flags & (int)(OutputStreamInfoFlags.OutputStreamProvidesSamples | OutputStreamInfoFlags.OutputStreamCanProvideSamples)) != 0;

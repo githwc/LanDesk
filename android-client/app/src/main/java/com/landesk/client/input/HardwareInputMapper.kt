@@ -13,6 +13,9 @@ object HardwareInputMapper {
     const val VK_SHIFT = 0x10
     const val VK_CONTROL = 0x11
     const val VK_MENU = 0x12 // Alt
+    const val VK_LSHIFT = 0xA0
+    const val VK_LCONTROL = 0xA2
+    const val VK_LMENU = 0xA4
     const val VK_PAUSE = 0x13
     const val VK_CAPITAL = 0x14
     const val VK_ESCAPE = 0x1B

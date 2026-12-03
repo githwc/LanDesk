@@ -15,11 +15,26 @@ namespace LanDesk.Core.Capture;
 /// </summary>
 public static class HardwareCapabilityProbe
 {
+    private static readonly object _cacheLock = new();
+    private static string _cachedKey = "";
+    private static long _cachedAtTickMs;
+    private static HostCapabilitiesDto? _cachedCaps;
+
     public static HostCapabilitiesDto Probe(List<DisplayInfoDto> displays)
     {
-        var caps = new HostCapabilitiesDto();
         int maxW = displays.Count > 0 ? displays.Max(d => d.Width) : 1920;
         int maxH = displays.Count > 0 ? displays.Max(d => d.Height) : 1080;
+        string cacheKey = $"{displays.Count}:{maxW}x{maxH}";
+        long nowTick = Environment.TickCount64;
+        lock (_cacheLock)
+        {
+            if (_cachedCaps != null && _cachedKey == cacheKey && (nowTick - _cachedAtTickMs) < 60_000)
+            {
+                return _cachedCaps;
+            }
+        }
+
+        var caps = new HostCapabilitiesDto();
         caps.MaxMonitorWidth = maxW;
         caps.MaxMonitorHeight = maxH;
         caps.Supports4K = maxW >= 3840 || maxH >= 2160;
@@ -126,6 +141,12 @@ public static class HardwareCapabilityProbe
         caps.SupportsHostMute = true;
         caps.HasVirtualAudioDevice = HostAudioMuteController.HasVirtualAudioSink(out _);
         caps.MacAddress = NetworkHelper.GetPrimaryPhysicalMacAddress();
+        lock (_cacheLock)
+        {
+            _cachedKey = cacheKey;
+            _cachedAtTickMs = Environment.TickCount64;
+            _cachedCaps = caps;
+        }
         return caps;
     }
 
@@ -174,6 +195,77 @@ public static class HardwareCapabilityProbe
         }
         catch { }
         return best;
+    }
+
+    /// <summary>
+    /// Enumerates all physical hardware GPUs (dGPU + iGPU) on this PC, excluding virtual display adapters & WARP.
+    /// Useful for diagnostics and identifying secondary iGPU (Intel QSV / Ryzen iGPU) offload availability.
+    /// </summary>
+    public static List<string> EnumerateHardwareGpus()
+    {
+        var gpus = new List<string>();
+        try
+        {
+            using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
+            for (uint a = 0; factory.EnumAdapters1(a, out var adapter).Success; a++)
+            {
+                using (adapter)
+                {
+                    var desc = adapter.Description1;
+                    string name = desc.Description?.Trim() ?? "";
+                    if (string.IsNullOrEmpty(name)) continue;
+                    if (name.Contains("Microsoft Basic", StringComparison.OrdinalIgnoreCase) ||
+                        name.Contains("Virtual", StringComparison.OrdinalIgnoreCase) ||
+                        name.Contains("Idd", StringComparison.OrdinalIgnoreCase) ||
+                        name.Contains("Parsec", StringComparison.OrdinalIgnoreCase) ||
+                        name.Contains("GameViewer", StringComparison.OrdinalIgnoreCase) ||
+                        name.Contains("Todesk", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    string tagged = $"{name} (0x{desc.VendorId:X4})";
+                    if (!gpus.Contains(tagged)) gpus.Add(tagged);
+                }
+            }
+        }
+        catch { }
+        return gpus;
+    }
+
+    /// <summary>
+    /// Detects background processes that commonly share/contend for GPU hardware video encoders (VCN / NVENC / QSV),
+    /// such as AMD Instant Replay (AMDRSServ), OBS Studio, Wallpaper Engine, or ShadowPlay/ShareX.
+    /// Never modifies or terminates any process; purely diagnostic telemetry.
+    /// </summary>
+    public static List<string> DetectActiveBackgroundEncoders()
+    {
+        var found = new List<string>();
+        try
+        {
+            var known = new (string Proc, string Label)[]
+            {
+                ("AMDRSServ", "AMD即时回放(AMDRSServ)"),
+                ("obs64", "OBS Studio"),
+                ("obs32", "OBS Studio"),
+                ("bdcam", "Bandicam"),
+                ("wallpaper64", "WallpaperEngine"),
+                ("wallpaper32", "WallpaperEngine"),
+                ("GameBarFTServer", "XboxGameBar")
+            };
+            foreach (var (proc, label) in known)
+            {
+                try
+                {
+                    var list = Process.GetProcessesByName(proc);
+                    if (list.Length > 0)
+                    {
+                        if (!found.Contains(label)) found.Add(label);
+                        foreach (var p in list) p.Dispose();
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return found;
     }
 
     [DllImport("user32.dll", CharSet = CharSet.Auto)]

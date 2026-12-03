@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicReference
  * - 20-byte Big-Endian header + 1200-byte MTU-safe chunks (zero 5G/IPv6 fragmentation).
  * - 64-bit Selective ACK (SACK) + sub-RTT Fast-Retransmit + slow-start / dynamic cwnd (64..480)
  *   sustaining 100-200+ Mbps direct over 5G public IPv6 & IPv4 NAT hole-punched links!
- * - Zero media bytes touch the self-hosted signaling server!
+ * - Zero media bytes touch the Self-Hosted signaling server!
  */
 object UdpP2pWire {
     const val HEADER_SIZE = 20
@@ -126,7 +126,7 @@ data class UdpPunchOptions(
  */
 object UdpP2pPuncher {
     /**
-     * Pre-opens up to 160 non-blocking NIO DatagramChannels on a single Selector IN PARALLEL with self-hosted relay
+     * Pre-opens up to 160 non-blocking NIO DatagramChannels on a single Selector IN PARALLEL with Self-Hosted
      * RELAY_P2P_INIT signaling so the phone blasts all CGNAT holes the millisecond RELAY_P2P_ANSWER arrives!
      */
     fun preOpenNioPool(
@@ -385,6 +385,7 @@ object UdpP2pPuncher {
 
         // 2. Single-thread NIO Selector receiver + gentle wave sender for up to 160 extra Symmetric NAT4 sockets!
         val selRef = nioSelector
+        val nioTxWakeLock = Object()
         if (selRef != null && extraChannels.isNotEmpty() && publicV4Peer != null) {
             val nioRx = Thread({
                 val bb = ByteBuffer.allocate(2048)
@@ -421,6 +422,7 @@ object UdpP2pPuncher {
                                         if (winnerRef.compareAndSet(null, UdpPunchResult(ch.socket(), remote, isIpv6 = false))) {
                                             winnerChannelRef.set(ch)
                                             done.set(true)
+                                            synchronized(nioTxWakeLock) { nioTxWakeLock.notifyAll() }
                                             latch.countDown()
                                         }
                                         break
@@ -430,6 +432,7 @@ object UdpP2pPuncher {
                                     if (winnerRef.compareAndSet(null, UdpPunchResult(ch.socket(), remote, isIpv6 = false))) {
                                         winnerChannelRef.set(ch)
                                         done.set(true)
+                                        synchronized(nioTxWakeLock) { nioTxWakeLock.notifyAll() }
                                         latch.countDown()
                                     }
                                     break
@@ -443,6 +446,9 @@ object UdpP2pPuncher {
                 }
             }, "LanDesk-PunchNioRx").apply { isDaemon = true }
 
+            // CRITICAL: NEVER call Thread.interrupt() on nioTx! DatagramChannel implements InterruptibleChannel, so
+            // interrupting a thread inside ch.send() SILENTLY CLOSES winnerCh with ClosedByInterruptException!
+            // Instead wake nioTx cleanly via done.set(true) + nioTxWakeLock.notifyAll()!
             val nioTx = Thread({
                 try {
                     while (!done.get() && System.currentTimeMillis() < deadline) {
@@ -450,14 +456,21 @@ object UdpP2pPuncher {
                         for (ch in extraChannels) {
                             if (done.get() || System.currentTimeMillis() >= deadline) break
                             try { ch.send(ByteBuffer.wrap(synPkt), publicV4Peer) } catch (_: Exception) {}
-                            if (++burst >= 64) {
+                            if (++burst >= 80) {
                                 burst = 0
-                                Thread.sleep(4)
+                                synchronized(nioTxWakeLock) {
+                                    if (!done.get()) {
+                                        try { nioTxWakeLock.wait(2) } catch (_: InterruptedException) { return@Thread }
+                                    }
+                                }
                             }
                         }
-                        Thread.sleep(90)
+                        synchronized(nioTxWakeLock) {
+                            if (!done.get()) {
+                                try { nioTxWakeLock.wait(65) } catch (_: InterruptedException) { return@Thread }
+                            }
+                        }
                     }
-                } catch (_: InterruptedException) {
                 } catch (_: Exception) {}
             }, "LanDesk-PunchNioTx").apply { isDaemon = true }
 
@@ -478,28 +491,42 @@ object UdpP2pPuncher {
         } catch (_: InterruptedException) {}
 
         done.set(true)
+        synchronized(nioTxWakeLock) { nioTxWakeLock.notifyAll() }
         try { nioSelector?.wakeup() } catch (_: Exception) {}
         val winner = winnerRef.get()
         val winnerCh = winnerChannelRef.get()
-        // Immediately interrupt sleeping tx/spray threads & close losing sockets so handoff takes <2ms (not ~300ms!)
+        // Close losing non-NIO sockets first so blocking PunchRx threads exit immediately
         for (s in allCandidateSockets) {
             if (s !== winner?.socket) {
                 try { s.close() } catch (_: Exception) {}
             }
         }
+        // Only interrupt non-NIO threads (NEVER interrupt NIO threads that touch winnerCh -> prevents ClosedByInterruptException!)
         for (t in workerThreads) {
-            try { t.interrupt() } catch (_: Exception) {}
+            if (!t.name.contains("Nio")) {
+                try { t.interrupt() } catch (_: Exception) {}
+            }
         }
+        // Join BOTH NioTx and NioRx cleanly BEFORE closing Selector & switching winnerCh to blocking mode!
         for (t in workerThreads) {
-            if (t.name.contains("NioRx") || t.name.contains("PunchRx")) {
-                try { t.join(120) } catch (_: Exception) {}
+            if (t.name.contains("Nio") || t.name.contains("PunchRx")) {
+                try { t.join(250) } catch (_: Exception) {}
             }
         }
         try { nioSelector?.close() } catch (_: Exception) {}
 
         if (winner != null) {
             if (winnerCh != null) {
-                try { winnerCh.configureBlocking(true) } catch (_: Exception) {}
+                if (!winnerCh.isOpen) {
+                    for (ch in extraChannels) try { ch.close() } catch (_: Exception) {}
+                    return null
+                }
+                try {
+                    winnerCh.configureBlocking(true)
+                } catch (_: Exception) {
+                    for (ch in extraChannels) try { ch.close() } catch (_: Exception) {}
+                    return null
+                }
             }
             try { winner.socket.soTimeout = 0 } catch (_: Exception) {}
             for (ch in extraChannels) {
@@ -620,11 +647,13 @@ object UdpP2pPuncher {
  */
 class UdpP2pTransport(
     private val socket: DatagramSocket,
-    private val remote: InetSocketAddress,
+    initialRemote: InetSocketAddress,
     sessionToken: String,
     isHost: Boolean,
     transportNameOverride: String? = null
 ) : RemoteTransport {
+    @Volatile private var remote: InetSocketAddress = initialRemote
+    @Volatile private var hasReceivedData: Boolean = false
 
     private class SentChunk(
         val seq: Long,
@@ -753,11 +782,11 @@ class UdpP2pTransport(
         }
     }
 
-    private fun sendDatagramRaw(datagram: ByteArray, isData: Boolean = false) {
+    private fun sendDatagramRaw(datagram: ByteArray, isData: Boolean = false, targetOverride: InetSocketAddress? = null) {
         if (closed.get()) return
         if (isData && simulatedSendDropRate > 0.0 && dropRng.nextDouble() < simulatedSendDropRate) return
         try {
-            socket.send(DatagramPacket(datagram, datagram.size, remote))
+            socket.send(DatagramPacket(datagram, datagram.size, targetOverride ?: remote))
             lastTxPacketMs.set(elapsedMs())
         } catch (_: Exception) {
             if (!closed.get()) closeInternal(sendClosePacket = false)
@@ -810,19 +839,23 @@ class UdpP2pTransport(
                 socket.receive(pkt)
                 if (pkt.length < UdpP2pWire.HEADER_SIZE) continue
                 val hdr = UdpP2pWire.tryParseHeader(buf, pkt.length, sessionTag) ?: continue
+                val sender = pkt.socketAddress as? InetSocketAddress
                 lastRxPacketMs.set(elapsedMs())
 
                 when (hdr.type) {
                     UdpP2pWire.TYPE_DATA -> {
+                        if (sender != null && sender != remote) remote = sender
+                        hasReceivedData = true
                         if (hdr.payloadLen > 0) {
                             handleIncomingData(hdr.seq, buf, UdpP2pWire.HEADER_SIZE, hdr.payloadLen)
                         }
                     }
                     UdpP2pWire.TYPE_ACK -> {
+                        if (sender != null && sender != remote) remote = sender
                         handleIncomingAck(hdr.seq, hdr.aux64)
                     }
-                    UdpP2pWire.TYPE_PUNCH_SYN -> {
-                        if (hdr.payloadLen == sessionTokenBytes.size) {
+                    UdpP2pWire.TYPE_PUNCH_SYN, UdpP2pWire.TYPE_PUNCH_ACK -> {
+                        if (hdr.seq != localRole && hdr.payloadLen == sessionTokenBytes.size) {
                             var match = true
                             for (i in sessionTokenBytes.indices) {
                                 if (buf[UdpP2pWire.HEADER_SIZE + i] != sessionTokenBytes[i]) {
@@ -830,17 +863,24 @@ class UdpP2pTransport(
                                 }
                             }
                             if (match) {
+                                val target = sender ?: remote
+                                if (hdr.type == UdpP2pWire.TYPE_PUNCH_ACK && !hasReceivedData && sender != null) {
+                                    remote = sender
+                                }
                                 val ack = UdpP2pWire.buildPacket(sessionTag, UdpP2pWire.TYPE_PUNCH_ACK, 0, localRole, 0L, sessionTokenBytes)
-                                sendDatagramRaw(ack)
+                                sendDatagramRaw(ack, isData = false, targetOverride = target)
                             }
                         }
                     }
                     UdpP2pWire.TYPE_KEEPALIVE -> {
+                        if (sender != null && sender != remote) remote = sender
                         sendAckNow()
                     }
                     UdpP2pWire.TYPE_CLOSE -> {
-                        closeInternal(sendClosePacket = false)
-                        return
+                        if (sender == null || sender == remote) {
+                            closeInternal(sendClosePacket = false)
+                            return
+                        }
                     }
                 }
             } catch (_: Exception) {

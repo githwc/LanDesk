@@ -6,7 +6,7 @@ namespace LanDesk.Core.Protocol;
 
 /// <summary>
 /// Transport abstraction so the exact same remote-desktop session engine runs over
-/// Phase 1 (LAN Direct TCP) and Phase 2 (Self-Hosted Relay Server).
+/// Phase 1 (LAN Direct TCP) and Phase 2 (Self-Hosted Public Relay Server).
 /// </summary>
 public interface IRemoteTransport : IAsyncDisposable
 {
@@ -82,20 +82,20 @@ public sealed class LanTcpTransport : IRemoteTransport
 }
 
 /// <summary>
-/// Phase 2 placeholder: Self-Hosted Public Relay transport.
-/// When Phase 2 is implemented, this dials the Self-Hosted Relay server, registers DeviceId,
+/// Phase 2 placeholder: Self-Hosted Public Server Relay transport.
+/// When Phase 2 is implemented, this dials the Self-Hosted relay server, registers DeviceId,
 /// and exposes the bridged Stream to the exact same RemoteSession pipeline.
 /// </summary>
-public sealed class CustomRelayTransport : IRemoteTransport
+public sealed class CloudRelayTransport : IRemoteTransport
 {
     private readonly RelayConfigDto _config;
 
-    public CustomRelayTransport(RelayConfigDto config)
+    public CloudRelayTransport(RelayConfigDto config)
     {
         _config = config;
     }
 
-    public string TransportName => "Custom-Relay";
+    public string TransportName => "Self-Hosted-Relay";
     public string RemoteEndpointDescription => $"{_config.ServerHost}:{_config.ServerPort}";
     public Stream Stream => throw new NotSupportedException("Self-Hosted Relay transport will be activated in Phase 2.");
     public bool IsConnected => false;
