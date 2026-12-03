@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.LanDesk" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:colorPrimary">#2563EB</item>
+        <item name="android:colorPrimaryDark">#0B1220</item>
+        <item name="android:colorAccent">#38BDF8</item>
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:statusBarColor">#000000</item>
+        <item name="android:navigationBarColor">#000000</item>
+    </style>
+
+    <style name="Theme.LanDesk.Light" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorPrimary">#2563EB</item>
+        <item name="android:colorPrimaryDark">#F3F5F9</item>
+        <item name="android:colorAccent">#2563EB</item>
+        <item name="android:windowBackground">#F3F5F9</item>
+        <item name="android:statusBarColor">#F3F5F9</item>
+        <item name="android:navigationBarColor">#FFFFFF</item>
+    </style>
+</resources>

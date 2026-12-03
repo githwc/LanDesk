@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LanDesk 远控</string>
+    <string name="accessibility_kb_service_label">LanDesk 远程键盘外设</string>
+    <string name="accessibility_kb_service_desc">仅在 LanDesk 远程桌面全屏控制期间接管外接实体键盘的 Win、Alt+Tab、Win+D 等系统快捷键并透传给电脑，不会读取屏幕内容或采集任何隐私信息。</string>
+</resources>

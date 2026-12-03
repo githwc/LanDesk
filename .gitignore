@@ -1,0 +1,26 @@
+# Build outputs & caches
+bin/
+obj/
+publish/
+dist/
+*.user
+*.suo
+.vs/
+
+# Android / Gradle
+android-client/.gradle/
+android-client/.kotlin/
+android-client/.idea/
+android-client/local.properties
+android-client/build/
+android-client/app/build/
+*.iml
+*.keystore
+*.jks
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.tmp
